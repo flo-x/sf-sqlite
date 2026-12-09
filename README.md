@@ -30,7 +30,7 @@ The database file holds the records and the work around them: extraction and wri
 
 A few things that make the daily work easier:
 
-- The query editor runs SQLite and SOQL in the same place, with saved tabs and a schema browser you can drag fields from.
+- The query editor runs SQLite and SOQL (via the `sf ` prefix) in the same place, with saved tabs and a schema browser you can drag fields from.
 - Each job keeps a run history with record counts and errors. Write-back progress can be filtered by status or by error.
 - CSV import and export are still there when a file is the format you need.
 
@@ -83,7 +83,8 @@ Push data from your local SQLite database back to Salesforce.
 Write and execute queries directly against your data.
 
 - Full-featured **SQL editor** with syntax highlighting, autocomplete for table and column names, and keyboard shortcuts.
-- Switch between **Execute SQLite** and **Execute SOQL** modes with a single toggle — the same editor runs SQL queries against your local database or SOQL queries against Salesforce.
+- Queries run against your local SQLite database by default. Prefix a query with `sf ` (e.g. `sf SELECT Id, Name FROM Account`) to run it as SOQL against Salesforce, so both kinds can live in the same editor.
+- Select a query and click the job button to create a job from it: it reads **Extract Job** when the selection starts with `sf` (the SOQL query is sent to the extraction job) and **Writeback Job** otherwise (the SQL query is sent to a writeback job). The button is disabled when nothing, or only blanks, is selected.
 - If you place the cursor inside a statement (with no selection), only that statement is executed. Select text to run just the selection.
 - Results are displayed in a data grid.
 - **Export results to CSV** with a single click.

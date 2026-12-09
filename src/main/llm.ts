@@ -323,8 +323,8 @@ The \`jobs\` object lets scripts trigger configured download and writeback jobs 
 
 **Identifying a job — use the display label shown in the UI job list:**
 - Standard download job: \`"<SfObject>: <jobName>"\` — e.g. \`"Account: extract"\` or \`"Contact: nightly sync"\`
-- SOQL download job with a name: \`"SOQL: <jobName>"\` — e.g. \`"SOQL: custom query"\`
-- SOQL download job without a name: \`"SOQL"\`
+- Custom SOQL download job: just \`"<jobName>"\` (no prefix) — e.g. \`"custom query"\`
+- Legacy custom SOQL download job without a name: \`"SOQL"\`
 - Job with no name (object only): just \`"<SfObject>"\` — e.g. \`"Account"\`
 - Writeback job: \`"<SfObject>: <jobName>"\` — e.g. \`"Account: writeback"\`
 

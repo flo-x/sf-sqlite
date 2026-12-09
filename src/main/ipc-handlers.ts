@@ -908,11 +908,11 @@ function getProviderBaseUrl(settings: LlmSettings): string {
 /**
  * Compute the display label for a download job — the same string shown in the
  * UI job list and used by jobs.runDownload() to identify a job.
- * Format: "SOQL: <name>" | "SOQL" | "<SfObject>: <name>" | "<SfObject>"
+ * Format: "<name>" (custom SOQL; "SOQL" for legacy unnamed jobs) | "<SfObject>: <name>" | "<SfObject>"
  */
 function extractJobLabel(j: ExtractJob): string {
   if (j.soqlQuery) {
-    return j.name ? `SOQL: ${j.name}` : 'SOQL'
+    return j.name || 'SOQL'
   }
   return j.name ? `${j.sfObject}: ${j.name}` : j.sfObject
 }

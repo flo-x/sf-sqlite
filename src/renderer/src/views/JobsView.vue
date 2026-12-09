@@ -909,7 +909,7 @@ const filteredJobs = computed((): ListEntry[] => {
       id: j.id,
       type: 'extract',
       name: j.soqlQuery
-        ? (j.name ? `SOQL: ${j.name}` : 'SOQL')
+        ? (j.name || 'SOQL')
         : (j.name ? `${j.sfObject}: ${j.name}` : j.sfObject),
       sortObject: j.soqlQuery ? 'SOQL' : j.sfObject,
       sortName: j.name,
@@ -1235,7 +1235,13 @@ watch(exDetailTab, (newTab, oldTab) => {
 
 async function exSave(andExecute: boolean): Promise<void> {
   exSaveError.value = ''
-  if (!exEditForm.value.name.trim()) exEditForm.value.name = 'extract'
+  if (!exEditForm.value.name.trim()) {
+    if (exEditForm.value.mode === 'soql') {
+      exSaveError.value = 'Job Name Suffix is required for custom (Raw SOQL) extraction jobs.'
+      return
+    }
+    exEditForm.value.name = 'extract'
+  }
   exSaving.value = true
   try {
     const job = await window.api.saveExtractJob({

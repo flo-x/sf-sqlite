@@ -122,7 +122,7 @@
           </table>
 
           <h3>Job execution methods</h3>
-          <p style="margin:0 0 8px;color:var(--text-muted);">Jobs are identified by their <strong>display label</strong> — the same string shown in the Jobs list (e.g. <code>"Account: extract"</code>, <code>"Contact: writeback"</code>, <code>"SOQL: monthly report"</code>). Use <code>jobs.list()</code> to discover available labels. Labels are matched case-insensitively.</p>
+          <p style="margin:0 0 8px;color:var(--text-muted);">Jobs are identified by their <strong>display label</strong> — the same string shown in the Jobs list (e.g. <code>"Account: extract"</code>, <code>"Contact: writeback"</code>, <code>"monthly report"</code> for a custom SOQL extraction job). Use <code>jobs.list()</code> to discover available labels. Labels are matched case-insensitively.</p>
           <table class="api-table">
             <tbody>
               <tr>

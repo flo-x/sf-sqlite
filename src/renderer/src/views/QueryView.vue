@@ -4,6 +4,7 @@
       <!-- Tab bar -->
       <div class="tab-bar">
         <button class="tab-open-btn" @click="openSavedQueriesPanel" title="Open saved query">📂</button>
+        <button class="tab-open-btn tab-new-btn" @click="queryStore.newTab()" title="New query">+</button>
         <div
           v-for="tab in queryStore.tabs"
           :key="tab.key"
@@ -31,60 +32,35 @@
           >💾</span>
           <span class="tab-close" @click.stop="closeTab(tab.key)">×</span>
         </div>
-        <button class="btn btn-ghost btn-sm" @click="queryStore.newTab()" style="padding: 4px 10px; border-radius:0;">+</button>
       </div>
 
       <!-- Toolbar -->
       <div class="toolbar" v-if="activeTab">
         <div class="execute-group">
-          <div class="execute-mode-toggle">
-            <button
-              class="mode-btn"
-              :class="{ active: executingMode === 'sqlite' }"
-              @click="executingMode = 'sqlite'"
-              title="Execute against SQLite"
-            >SQLite</button>
-            <button
-              class="mode-btn"
-              :class="{ active: executingMode === 'soql' }"
-              :disabled="!conn.sfConnected"
-              :title="conn.sfConnected ? 'Execute against Salesforce' : 'Connect to Salesforce first'"
-              @click="executingMode = 'soql'"
-            >SOQL</button>
-          </div>
           <div class="mode-info-wrap">
-            <button class="mode-info-btn" @click="toggleModeInfo" title="About execution modes">i</button>
+            <button class="mode-info-btn" @click="toggleModeInfo" title="About running queries">i</button>
             <div v-if="modeInfoOpen" class="mode-info-popover" @click.stop>
-              <p><strong>SQLite</strong> — queries run against the local SQLite database.</p>
-              <p><strong>SOQL</strong> — queries run against Salesforce using the SOQL language. Requires an active Salesforce connection.</p>
-              <p><strong>Tip:</strong> Prefix any query with <code>sf </code> to run it as SOQL regardless of the toggle setting — useful for mixing SQLite and SOQL in the same editor session.</p>
+              <p>Queries are executed against the local SQLite database.</p> <p>Queries prefixed with <code>sf</code> are executed as SOQL against Salesforce (requires an active Salesforce connection).</p><p>E.g., <code>sf SELECT Id FROM Account</code>.</p>
+              <p>Consecutive non-blank lines are considered as a single query.</p>
             </div>
           </div>
           <button
             class="btn btn-primary btn-sm"
-            :disabled="activeTab.executing || (executingMode === 'soql' && !conn.sfConnected)"
-            @click="runQuery(executingMode)"
+            :disabled="activeTab.executing"
+            @click="runQuery()"
           >
             <span v-if="activeTab.executing" class="spinner" style="width:12px;height:12px;border-width:2px;"></span>
-            ▶ Execute {{ executingMode === 'soql' ? 'SOQL' : 'SQLite' }}
+            ▶ Execute
           </button>
         </div>
         <span style="font-size:11px; color:var(--text-muted);">{{ isMac ? '⌘↵' : 'Ctrl+Enter' }}</span>
         <div class="toolbar-sep"></div>
         <button
-          v-if="executingMode === 'sqlite'"
           class="btn btn-secondary btn-sm"
-          :disabled="!conn.sfConnected"
-          :title="conn.sfConnected ? 'Create an upload job from this query' : 'Connect to Salesforce first'"
-          @click="sendToWriteback"
-        >⬆ Upload to SF</button>
-        <button
-          v-if="executingMode === 'soql'"
-          class="btn btn-secondary btn-sm"
-          :disabled="!conn.sfConnected"
-          :title="conn.sfConnected ? 'Create an extraction job from this query' : 'Connect to Salesforce first'"
-          @click="sendToExtract"
-        >⬇ Download</button>
+          :disabled="!conn.sfConnected || !hasJobSelection"
+          :title="jobButtonTitle"
+          @click="sendToJob"
+        >{{ jobButtonIsExtract ? '⬇ Extract Job' : '⬆ Writeback Job' }}</button>
         <div class="toolbar-right">
           <span v-if="activeTab.result" style="font-size:12px; color:var(--text-muted);">{{ activeTab.result.totalCount.toLocaleString() }} rows · {{ activeTab.result.durationMs }}ms</span>
           <button
@@ -330,7 +306,6 @@ function registerEditorAiContextListener(): void {
   })
 }
 
-const executingMode = ref<'sqlite' | 'soql'>('sqlite')
 const modeInfoOpen = ref(false)
 
 function closeModeInfo(): void {
@@ -504,7 +479,7 @@ function syncEditorHeight(): void {
 function onGlobalKeydown(e: KeyboardEvent): void {
   if (e.key === 'Enter' && (e.metaKey || e.ctrlKey)) {
     e.preventDefault()
-    runQuery(executingMode.value)
+    runQuery()
   }
 }
 
@@ -621,8 +596,8 @@ function initEditor(): void {
     dropIntoEditor: { enabled: false },
   })
 
-  editor.addCommand(monaco.KeyMod.CtrlCmd | monaco.KeyCode.Enter, () => runQuery(executingMode.value))
-  editor.addCommand(monaco.KeyCode.F5, () => runQuery(executingMode.value))
+  editor.addCommand(monaco.KeyMod.CtrlCmd | monaco.KeyCode.Enter, () => runQuery())
+  editor.addCommand(monaco.KeyCode.F5, () => runQuery())
   editor.addCommand(monaco.KeyMod.CtrlCmd | monaco.KeyCode.KeyS, () => saveQuery())
 
   // By default Monaco keeps the suggestions popup open when the cursor moves
@@ -633,6 +608,8 @@ function initEditor(): void {
       editor!.trigger('', 'hideSuggestWidget', {})
     }
   })
+
+  editor.onDidChangeCursorSelection(updateJobSelection)
 
   editor.onDidChangeModelContent(() => {
     const key = queryStore.activeTabKey
@@ -666,10 +643,6 @@ watch(() => queryStore.activeTabKey, (newKey, oldKey) => {
     const vs = newKey ? tabViewStates.get(newKey) : undefined
     editor.restoreViewState(vs ?? null)
   }
-})
-
-watch(executingMode, (mode) => {
-  schemaTab.value = mode === 'soql' ? 'sf' : 'sqlite'
 })
 
 watch(() => conn.dbConnected, async (v) => {
@@ -811,9 +784,10 @@ function stripSoqlCommentLines(text: string): string {
   return lines.slice(start, end + 1).join('\n')
 }
 
-async function runQuery(mode: 'sqlite' | 'soql'): Promise<void> {
+async function runQuery(): Promise<void> {
   const tab = activeTab.value
   if (!tab) return
+  let mode: 'sqlite' | 'soql' = 'sqlite'
   let queryText = getEffectiveQuery()
 
   // Strip leading comment lines before mode detection so a comment header
@@ -821,7 +795,7 @@ async function runQuery(mode: 'sqlite' | 'soql'): Promise<void> {
   queryText = stripLeadingCommentLines(queryText)
 
   // Auto-detect SOQL: if the statement starts with "sf" followed by whitespace,
-  // strip that prefix and force SOQL mode regardless of the mode toggle.
+  // strip that prefix and run it as SOQL.
   const sfMatch = /^sf\s+([\s\S]*)/.exec(queryText)
   if (sfMatch) {
     mode = 'soql'
@@ -834,8 +808,6 @@ async function runQuery(mode: 'sqlite' | 'soql'): Promise<void> {
   if (!queryText.trim()) return
 
   void saveDraftAllTabs()  // draft on execute (fire-and-forget)
-  // Do not assign executingMode here: an "sf " prefix forces SOQL execution
-  // without changing the SQLite/SOQL toggle (so mixed sessions stay on SQLite).
   queryStore.setExecuting(tab.key, true)
   queryStore.updateSortCriteria(tab.key, [])
   try {
@@ -901,16 +873,44 @@ function sortCriteriaToOrderBy(tab: { result: PagedQueryResult | null; sortCrite
   }))
 }
 
-function sendToExtract(): void {
-  const queryText = getEffectiveQuery().trim()
-  if (!queryText) return
-  router.push({ path: '/jobs', state: { pendingSoql: queryText } })
+// Selection-driven job button: only enabled with a non-blank selection. The label
+// follows the selection ("sf" prefix => Extract) and keeps its last value otherwise.
+const hasJobSelection = ref(false)
+const jobButtonIsExtract = ref(false)
+
+const jobButtonTitle = computed(() => {
+  if (!conn.sfConnected) {
+    return 'Connect to Salesforce first'
+  }
+  if (!hasJobSelection.value) {
+    return 'Select a query in the editor first'
+  }
+  return jobButtonIsExtract.value
+    ? 'Create an extraction job from the selected SOQL query'
+    : 'Create a writeback job from the selected query'
+})
+
+function updateJobSelection(): void {
+  const text = editor?.getModel() && editor.getSelection() && !editor.getSelection()!.isEmpty()
+    ? editor.getModel()!.getValueInRange(editor.getSelection()!)
+    : ''
+  hasJobSelection.value = text.trim().length > 0
+  if (hasJobSelection.value) {
+    jobButtonIsExtract.value = /^sf\s/.test(stripLeadingCommentLines(text).trimStart())
+  }
 }
 
-function sendToWriteback(): void {
-  const queryText = getEffectiveQuery().trim()
-  if (!queryText) return
-  router.push({ path: '/jobs', state: { pendingSql: queryText } })
+function sendToJob(): void {
+  const selection = getEditorSelectionSnapshot()?.content ?? ''
+  if (!selection.trim()) {
+    return
+  }
+  const text = stripLeadingCommentLines(selection).trim()
+  if (/^sf\s/.test(text)) {
+    router.push({ path: '/jobs', state: { pendingSoql: text.replace(/^sf\s+/, '') } })
+  } else {
+    router.push({ path: '/jobs', state: { pendingSql: selection.trim() } })
+  }
 }
 
 async function saveTab(key: string): Promise<void> {
@@ -1191,8 +1191,9 @@ onUnmounted(() => {
 .tab-save { font-size: 11px; opacity: 0.2; cursor: pointer; padding: 0 2px; transition: opacity 0.15s; flex-shrink: 0; }
 .tab-save:hover { opacity: 0.6; }
 .tab-save.dirty { opacity: 1; }
-.tab-open-btn { background: none; border: none; cursor: pointer; font-size: 14px; padding: 0 8px; opacity: 0.6; transition: opacity 0.15s; flex-shrink: 0; border-right: 1px solid var(--border); }
-.tab-open-btn:hover { opacity: 1; }
+.tab-open-btn { background: none; border: none; cursor: pointer; font-size: 14px; padding: 0 8px; opacity: 0.6; transition: opacity 0.15s; flex-shrink: 0; }
+.tab-open-btn:hover { opacity: 1; background: var(--primary); color: #fff; }
+.tab-new-btn { font-size: 16px; border-right: 1px solid var(--border); }
 .tab-rename-input { border: 1px solid var(--primary); border-radius: 2px; padding: 0 4px; font-size: 13px; width: 120px; }
 .modal-backdrop { position: fixed; inset: 0; background: rgba(0,0,0,0.35); z-index: 1000; display: flex; align-items: center; justify-content: center; }
 .modal-box { background: var(--surface); border-radius: var(--radius); padding: 24px; max-width: 360px; width: 100%; box-shadow: var(--shadow-md); }
@@ -1206,15 +1207,10 @@ onUnmounted(() => {
 .saved-query-del { opacity: 0.4; padding: 2px 6px !important; }
 .saved-query-del:hover { opacity: 1; }
 .execute-group { display: flex; align-items: center; gap: 0; }
-.execute-mode-toggle { display: flex; border: 1px solid var(--border); border-radius: var(--radius-sm); overflow: hidden; margin-right: 4px; }
-.mode-btn { padding: 3px 10px; font-size: 11px; font-weight: 600; background: var(--surface); border: none; cursor: pointer; color: var(--text-muted); transition: background 0.15s, color 0.15s; }
-.mode-btn + .mode-btn { border-left: 1px solid var(--border); }
-.mode-btn.active { background: var(--primary); color: #fff; }
-.mode-btn:disabled { opacity: 0.4; cursor: not-allowed; }
 .mode-info-wrap { position: relative; display: flex; align-items: center; margin-right: 8px; }
-.mode-info-btn { width: 16px; height: 16px; border-radius: 50%; border: 1px solid var(--border); background: var(--surface); color: var(--text-muted); font-size: 10px; font-weight: 700; font-style: italic; cursor: pointer; display: flex; align-items: center; justify-content: center; padding: 0; line-height: 1; transition: color 0.15s, border-color 0.15s, background 0.15s; flex-shrink: 0; }
-.mode-info-btn:hover { color: var(--text); border-color: var(--text-muted); background: var(--surface2); }
-.mode-info-popover { position: absolute; top: calc(100% + 7px); left: 50%; transform: translateX(-50%); background: var(--surface); border: 1px solid var(--border); border-radius: var(--radius); box-shadow: var(--shadow-md); padding: 12px 14px; width: 290px; z-index: 200; display: flex; flex-direction: column; gap: 8px; }
+.mode-info-btn { width: 18px; height: 18px; border-radius: 50%; border: 1px solid var(--primary); background: var(--surface); color: var(--primary); font-size: 11px; font-weight: 700; font-style: italic; cursor: pointer; display: flex; align-items: center; justify-content: center; padding: 0; line-height: 1; transition: color 0.15s, border-color 0.15s, background 0.15s; flex-shrink: 0; }
+.mode-info-btn:hover { color: #fff; border-color: var(--primary); background: var(--primary); }
+.mode-info-popover { position: absolute; top: calc(100% + 7px); left: 0; background: var(--surface); border: 1px solid var(--border); border-radius: var(--radius); box-shadow: var(--shadow-md); padding: 12px 14px; width: 290px; z-index: 200; display: flex; flex-direction: column; gap: 8px; }
 .mode-info-popover p { margin: 0; font-size: 12px; color: var(--text); line-height: 1.55; }
 .mode-info-popover code { font-family: monospace; font-size: 11px; background: var(--surface2); padding: 1px 4px; border-radius: 3px; }
 .schema-tabs { display: flex; border-bottom: 1px solid var(--border); flex-shrink: 0; }
