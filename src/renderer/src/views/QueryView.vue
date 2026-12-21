@@ -4,7 +4,7 @@
       <!-- Tab bar -->
       <div class="tab-bar">
         <button class="tab-open-btn" @click="openSavedQueriesPanel" title="Open saved query">📂</button>
-        <button class="tab-open-btn tab-new-btn" @click="queryStore.newTab()" title="New query">+</button>
+        <button class="tab-open-btn tab-new-btn" @click="addTab" title="New query">+</button>
         <div
           v-for="tab in queryStore.tabs"
           :key="tab.key"
@@ -24,12 +24,6 @@
             @blur="renamingTab = null"
             @click.stop
           />
-          <span
-            class="tab-save"
-            :class="{ dirty: tab.sqlText !== tab.savedSqlText }"
-            @click.stop="saveTab(tab.key)"
-            title="Save"
-          >💾</span>
           <span class="tab-close" @click.stop="closeTab(tab.key)">×</span>
         </div>
       </div>
@@ -153,19 +147,6 @@
       <AiChatPanel :get-editor-selection="getEditorSelectionSnapshot" @insert-sql="insertSqlFromAi" @insert-js="openInScriptEditor" style="flex:1;min-height:0;overflow:hidden;" />
     </div>
 
-    <!-- Unsaved dialog -->
-    <div v-if="unsavedDialog" class="modal-backdrop">
-      <div class="modal-box">
-        <h3>Unsaved Changes</h3>
-        <p>Save changes to "{{ unsavedDialog.name }}" before closing?</p>
-        <div style="display:flex; gap:8px; justify-content:flex-end; margin-top:16px;">
-          <button class="btn btn-ghost btn-sm" @click="unsavedDialog = null">Cancel</button>
-          <button class="btn btn-secondary btn-sm" @click="discardAndClose">Discard</button>
-          <button class="btn btn-primary btn-sm" @click="saveAndClose">Save</button>
-        </div>
-      </div>
-    </div>
-
     <!-- Open Saved Queries dialog -->
     <div v-if="openSavedDialog" class="modal-backdrop" @click.self="openSavedDialog = false">
       <div class="modal-box modal-box-lg">
@@ -182,6 +163,7 @@
             :title="q.sqlText"
           >
             <span class="saved-query-name">{{ q.name }}</span>
+            <span class="saved-query-date" title="Last edited">{{ formatEdited(q.updatedAt) }}</span>
             <button class="btn btn-ghost btn-sm saved-query-del" @click.stop="showDeleteConfirm(q)" title="Delete this query">🗑</button>
           </div>
         </div>
@@ -264,7 +246,7 @@ import SchemaBrowser from '../components/SchemaBrowser.vue'
 import SFSchemaBrowser from '../components/SFSchemaBrowser.vue'
 import AiChatPanel from '../components/AiChatPanel.vue'
 import { buildEditorContentResponse, type EditorSelectionSnapshot } from '../utils/editorAiContext'
-import type { JobResult, SavedQuery, QueryDraft, PagedQueryResult, SortCriterion } from '../../../shared/types'
+import type { JobResult, SavedQuery, PagedQueryResult, SortCriterion } from '../../../shared/types'
 
 const QUERY_PAGE_SIZE = 100000
 
@@ -336,7 +318,6 @@ const aiPanelWidth = ref(parseInt(localStorage.getItem(AI_WIDTH_KEY) ?? '400', 1
 const renamingTab = ref<string | null>(null)
 const renameValue = ref('')
 const router = useRouter()
-const unsavedDialog = ref<{ key: string; name: string } | null>(null)
 const openSavedDialog = ref(false)
 const savedQueriesList = ref<SavedQuery[]>([])
 const deleteConfirmDialog = ref<{ id: number; name: string } | null>(null)
@@ -347,9 +328,6 @@ const saveToTableDialog = ref<{
   error: string | null
 } | null>(null)
 const saveToTableInput = ref<HTMLInputElement | null>(null)
-
-interface UnsavedPending { key: string }
-const pendingClose = ref<UnsavedPending | null>(null)
 
 const activeTab = computed(() => queryStore.getActiveTab())
 
@@ -483,56 +461,127 @@ function onGlobalKeydown(e: KeyboardEvent): void {
   }
 }
 
-// ── Draft auto-save ────────────────────────────────────────────────────────────
-const IDLE_DRAFT_MS = 15_000
-let idleDraftTimer: ReturnType<typeof setTimeout> | null = null
+// ── Auto-save ──────────────────────────────────────────────────────────────────
+// There is a single copy of every query. It is saved automatically (idle timer,
+// window blur, execute, quit, rename, close) into _sf_bridge_queries. Closing a tab
+// keeps the query (is_open = 0) so it can be reopened from the 📂 list; empty
+// queries are deleted instead.
+const IDLE_SAVE_MS = 15_000
+const DEFAULT_TAB_NAME_RE = /^Untitled Query \d+$/
+let idleSaveTimer: ReturnType<typeof setTimeout> | null = null
 let unregisterQuitHandler: (() => void) | null = null
 
-async function saveDraftAllTabs(): Promise<void> {
-  // Ensure the active tab's current view state is captured before iterating
-  if (editor && queryStore.activeTabKey) {
-    const vs = editor.saveViewState()
+interface TabSnapshot {
+  key: string
+  savedId: number | null
+  name: string
+  sqlText: string
+  tabOrder: number
+  viewState: string | null
+}
+
+// tab key -> database id, remembered even after the tab leaves the store (close).
+const persistedIds = new Map<string, number>()
+// tab key -> signature of the last persisted state, to skip redundant writes.
+const lastPersistedSig = new Map<string, string>()
+// tab key -> in-flight save chain. Saves for the same tab run sequentially so a
+// tab without an id yet can never be inserted twice.
+const persistChains = new Map<string, Promise<void>>()
+
+function snapshotTab(tab: { key: string; savedId: number | null; name: string; sqlText: string }): TabSnapshot {
+  let vs: monaco.editor.ICodeEditorViewState | null | undefined
+  if (editor && tab.key === queryStore.activeTabKey) {
+    vs = editor.saveViewState()
     if (vs) {
-      tabViewStates.set(queryStore.activeTabKey, vs)
+      tabViewStates.set(tab.key, vs)
     }
+  } else {
+    vs = tabViewStates.get(tab.key)
   }
-  for (const [i, tab] of queryStore.tabs.entries()) {
-    const vs = tabViewStates.get(tab.key)
-    await window.api.upsertQueryDraft({
-      tabKey: tab.key,
-      savedId: tab.savedId,
-      name: tab.name,
-      sqlText: tab.sqlText,
-      tabOrder: i,
-      viewState: vs ? JSON.stringify(vs) : null
-    } satisfies Omit<QueryDraft, 'updatedAt'>)
+  return {
+    key: tab.key,
+    savedId: tab.savedId,
+    name: tab.name,
+    sqlText: tab.sqlText,
+    tabOrder: Math.max(0, queryStore.tabs.findIndex((t) => t.key === tab.key)),
+    viewState: vs ? JSON.stringify(vs) : null
   }
 }
 
-function scheduleIdleDraft(): void {
-  if (idleDraftTimer !== null) clearTimeout(idleDraftTimer)
-  idleDraftTimer = setTimeout(() => { void saveDraftAllTabs() }, IDLE_DRAFT_MS)
+async function doPersist(snap: TabSnapshot, isOpen: boolean): Promise<void> {
+  const id = persistedIds.get(snap.key) ?? snap.savedId
+  const isEmpty = snap.sqlText.trim() === ''
+  const hasCustomName = !DEFAULT_TAB_NAME_RE.test(snap.name)
+
+  if (!isOpen && isEmpty) {
+    // Closing an empty query: nothing worth keeping.
+    if (id != null) {
+      await window.api.deleteQuery(id)
+    }
+    persistedIds.delete(snap.key)
+    lastPersistedSig.delete(snap.key)
+    return
+  }
+  if (id == null && isEmpty && !hasCustomName) {
+    return
+  }
+  const sig = JSON.stringify([id, snap.name, snap.sqlText, snap.tabOrder, snap.viewState, isOpen])
+  if (lastPersistedSig.get(snap.key) === sig) {
+    return
+  }
+  const saved = await window.api.saveQuery({
+    id: id ?? undefined,
+    name: snap.name,
+    sqlText: snap.sqlText,
+    tabOrder: snap.tabOrder,
+    viewState: snap.viewState,
+    isOpen
+  })
+  persistedIds.set(snap.key, saved.id)
+  lastPersistedSig.set(snap.key, JSON.stringify([saved.id, snap.name, snap.sqlText, snap.tabOrder, snap.viewState, isOpen]))
+  queryStore.setSavedId(snap.key, saved.id)
 }
 
-function onWindowBlur(): void { void saveDraftAllTabs() }
+function persistSnapshot(snap: TabSnapshot, isOpen = true): Promise<void> {
+  const prev = persistChains.get(snap.key) ?? Promise.resolve()
+  const next = prev.then(() => doPersist(snap, isOpen)).catch((err) => {
+    console.error('Failed to save query', err)
+  })
+  persistChains.set(snap.key, next)
+  return next
+}
+
+async function saveAllTabs(): Promise<void> {
+  const snaps = queryStore.tabs.map((tab) => snapshotTab(tab))
+  await Promise.all(snaps.map((snap) => persistSnapshot(snap)))
+}
+
+function scheduleIdleSave(): void {
+  if (idleSaveTimer !== null) {
+    clearTimeout(idleSaveTimer)
+  }
+  idleSaveTimer = setTimeout(() => { void saveAllTabs() }, IDLE_SAVE_MS)
+}
+
+function onWindowBlur(): void { void saveAllTabs() }
+
+async function loadQueriesFromDb(): Promise<void> {
+  const queries = await window.api.listSavedQueries()
+  persistedIds.clear()
+  lastPersistedSig.clear()
+  persistChains.clear()
+  queryStore.loadQueries(queries)
+}
 
 onMounted(async () => {
   window.addEventListener('keydown', onGlobalKeydown)
   window.addEventListener('blur', onWindowBlur)
 
-  unregisterQuitHandler = registerQuitHandler(() => saveDraftAllTabs())
+  unregisterQuitHandler = registerQuitHandler(() => saveAllTabs())
 
   if (!conn.dbConnected) return
   if (!queryStore.initialized) {
-    const [drafts, savedQueries] = await Promise.all([
-      window.api.listQueryDrafts(),
-      window.api.listSavedQueries()
-    ])
-    if (drafts.length > 0) {
-      queryStore.loadFromDrafts(drafts, savedQueries)
-    } else {
-      queryStore.loadFromSaved(savedQueries)
-    }
+    await loadQueriesFromDb()
   }
   await nextTick()
   syncEditorHeight()
@@ -598,7 +647,7 @@ function initEditor(): void {
 
   editor.addCommand(monaco.KeyMod.CtrlCmd | monaco.KeyCode.Enter, () => runQuery())
   editor.addCommand(monaco.KeyCode.F5, () => runQuery())
-  editor.addCommand(monaco.KeyMod.CtrlCmd | monaco.KeyCode.KeyS, () => saveQuery())
+  editor.addCommand(monaco.KeyMod.CtrlCmd | monaco.KeyCode.KeyS, () => { void saveActiveTab() })
 
   // By default Monaco keeps the suggestions popup open when the cursor moves
   // left or right. We override that so navigating with arrow keys always
@@ -614,7 +663,7 @@ function initEditor(): void {
   editor.onDidChangeModelContent(() => {
     const key = queryStore.activeTabKey
     if (key) queryStore.updateSql(key, editor!.getValue())
-    scheduleIdleDraft()
+    scheduleIdleSave()
   })
 
   // Seed the view-state map from whatever was loaded from the database, then
@@ -647,15 +696,7 @@ watch(() => queryStore.activeTabKey, (newKey, oldKey) => {
 
 watch(() => conn.dbConnected, async (v) => {
   if (v) {
-    const [drafts, savedQueries] = await Promise.all([
-      window.api.listQueryDrafts(),
-      window.api.listSavedQueries()
-    ])
-    if (drafts.length > 0) {
-      queryStore.loadFromDrafts(drafts, savedQueries)
-    } else {
-      queryStore.loadFromSaved(savedQueries)
-    }
+    await loadQueriesFromDb()
     await nextTick()
     syncEditorHeight()
     if (!editor) initEditor()
@@ -807,7 +848,7 @@ async function runQuery(): Promise<void> {
   }
   if (!queryText.trim()) return
 
-  void saveDraftAllTabs()  // draft on execute (fire-and-forget)
+  void saveAllTabs()  // auto-save on execute (fire-and-forget)
   queryStore.setExecuting(tab.key, true)
   queryStore.updateSortCriteria(tab.key, [])
   try {
@@ -913,31 +954,25 @@ function sendToJob(): void {
   }
 }
 
-async function saveTab(key: string): Promise<void> {
-  const tab = queryStore.tabs.find((t) => t.key === key)
-  if (!tab) return
-  // Capture the current view state: use the live editor state for the active tab,
-  // or whatever is already stored for background tabs.
-  let viewState: string | null = null
-  if (editor && key === queryStore.activeTabKey) {
-    const vs = editor.saveViewState()
-    viewState = vs ? JSON.stringify(vs) : null
-  } else {
-    const vs = tabViewStates.get(key)
-    viewState = vs ? JSON.stringify(vs) : null
+async function saveActiveTab(): Promise<void> {
+  if (activeTab.value) {
+    await persistSnapshot(snapshotTab(activeTab.value))
   }
-  const saved = await window.api.saveQuery({
-    id: tab.savedId ?? undefined,
-    name: tab.name,
-    sqlText: tab.sqlText,
-    tabOrder: queryStore.tabs.indexOf(tab),
-    viewState
-  })
-  queryStore.markSaved(tab.key, saved.id, saved.name, saved.sqlText)
 }
 
-async function saveQuery(): Promise<void> {
-  if (activeTab.value) await saveTab(activeTab.value.key)
+async function addTab(): Promise<void> {
+  // Refresh stored names so the default "Untitled Query N" is unique across all saved queries.
+  try {
+    const queries = await window.api.listSavedQueries()
+    queryStore.setStoredNames(queries.map((q) => q.name))
+  } catch { /* fall back to names known by the store */ }
+  queryStore.newTab()
+}
+
+function formatEdited(iso: string): string {
+  const d = new Date(iso)
+  if (Number.isNaN(d.getTime())) return ''
+  return d.toLocaleString([], { dateStyle: 'short', timeStyle: 'short' })
 }
 
 async function openSavedQueriesPanel(): Promise<void> {
@@ -951,12 +986,15 @@ function openSavedQuery(q: SavedQuery): void {
     queryStore.setActiveTab(existing.key)
   } else {
     const tab = queryStore.newTab(q.name, q.sqlText)
-    queryStore.markSaved(tab.key, q.id, q.name, q.sqlText)
+    queryStore.setSavedId(tab.key, q.id)
+    persistedIds.set(tab.key, q.id)
     if (q.viewState) {
       try {
         tabViewStates.set(tab.key, JSON.parse(q.viewState))
       } catch { /* ignore corrupt data */ }
     }
+    // Mark the query as open again (and move it to the end of the tab bar).
+    void persistSnapshot(snapshotTab(tab))
   }
   openSavedDialog.value = false
 }
@@ -970,7 +1008,12 @@ async function doDeleteSavedQuery(): Promise<void> {
   const { id } = deleteConfirmDialog.value
   deleteConfirmDialog.value = null
   const existingTab = queryStore.tabs.find((t) => t.savedId === id)
-  if (existingTab) queryStore.closeTab(existingTab.key)
+  if (existingTab) {
+    tabViewStates.delete(existingTab.key)
+    persistedIds.delete(existingTab.key)
+    lastPersistedSig.delete(existingTab.key)
+    queryStore.closeTab(existingTab.key)
+  }
   await window.api.deleteQuery(id)
   savedQueriesList.value = await window.api.listSavedQueries()
 }
@@ -1055,32 +1098,11 @@ async function doSaveToTable(replace: boolean): Promise<void> {
 function closeTab(key: string): void {
   const tab = queryStore.tabs.find((t) => t.key === key)
   if (!tab) return
-  if (tab.sqlText !== tab.savedSqlText) {
-    unsavedDialog.value = { key, name: tab.name }
-    pendingClose.value = { key }
-    return
-  }
+  const snap = snapshotTab(tab)
   tabViewStates.delete(key)
-  void window.api.deleteQueryDraft(key)
   queryStore.closeTab(key)
-}
-
-async function saveAndClose(): Promise<void> {
-  if (!pendingClose.value || !unsavedDialog.value) return
-  const key = pendingClose.value.key
-  await saveTab(key)
-  queryStore.closeTab(key)
-  unsavedDialog.value = null
-  pendingClose.value = null
-}
-
-function discardAndClose(): void {
-  if (!pendingClose.value) return
-  const key = pendingClose.value.key
-  void window.api.deleteQueryDraft(key)
-  queryStore.closeTab(key)
-  unsavedDialog.value = null
-  pendingClose.value = null
+  // Keep the query (hidden from the tab bar) unless it is empty.
+  void persistSnapshot(snap, false)
 }
 
 function startTabRename(key: string): void {
@@ -1097,7 +1119,7 @@ function confirmTabRename(key: string): void {
   renamingTab.value = null
   if (!newName || newName === tab.name) return
   tab.name = newName
-  if (tab.savedId !== null) saveTab(key)
+  void persistSnapshot(snapshotTab(tab))
 }
 
 
@@ -1163,7 +1185,7 @@ onUnmounted(() => {
   window.removeEventListener('keydown', onGlobalKeydown)
   window.removeEventListener('blur', onWindowBlur)
   document.removeEventListener('click', closeModeInfo)
-  if (idleDraftTimer !== null) clearTimeout(idleDraftTimer)
+  if (idleSaveTimer !== null) clearTimeout(idleSaveTimer)
   unregisterQuitHandler?.()
   offLlmGetEditorRequest?.()
   offLlmGetEditorRequest = null
@@ -1188,9 +1210,6 @@ onUnmounted(() => {
 .schema-resize-handle::after { content: ''; position: absolute; top: 50%; left: 50%; transform: translate(-50%, -50%); width: 3px; height: 48px; border-radius: 99px; background: var(--border); transition: background 0.15s, height 0.15s; }
 .schema-resize-handle:hover::after, .schema-resize-handle:active::after { background: var(--primary); height: 64px; }
 .tab-label { flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; }
-.tab-save { font-size: 11px; opacity: 0.2; cursor: pointer; padding: 0 2px; transition: opacity 0.15s; flex-shrink: 0; }
-.tab-save:hover { opacity: 0.6; }
-.tab-save.dirty { opacity: 1; }
 .tab-open-btn { background: none; border: none; cursor: pointer; font-size: 14px; padding: 0 8px; opacity: 0.6; transition: opacity 0.15s; flex-shrink: 0; }
 .tab-open-btn:hover { opacity: 1; background: var(--primary); color: #fff; }
 .tab-new-btn { font-size: 16px; border-right: 1px solid var(--border); }
@@ -1204,6 +1223,7 @@ onUnmounted(() => {
 .saved-query-item:hover { background: var(--surface2); }
 .saved-query-item + .saved-query-item { border-top: 1px solid var(--border); }
 .saved-query-name { flex: 1; font-size: 13px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.saved-query-date { font-size: 11px; color: var(--text-muted); white-space: nowrap; flex-shrink: 0; }
 .saved-query-del { opacity: 0.4; padding: 2px 6px !important; }
 .saved-query-del:hover { opacity: 1; }
 .execute-group { display: flex; align-items: center; gap: 0; }

@@ -10,15 +10,17 @@ import type {
   DescribeResult,
   ExtractJob,
   ExtractJobInput,
-  ExtractDraftSaveResult,
+  ExtractJobUpdateResult,
   RunHistoryEntry,
   WritebackJob,
   WritebackJobInput,
-  WritebackDraftSaveResult,
+  WritebackJobUpdateResult,
   WritebackRunEntry,
   SavedQuery,
-  QueryDraft,
-  ScriptDraft,
+  JobType,
+  JobVersion,
+  JobVersionReason,
+  JobVersionRestoreResult,
   JobProgress,
   JobResult,
   RecentDatabase,
@@ -116,7 +118,7 @@ const api = {
   listSavedQueries: (): Promise<SavedQuery[]> =>
     ipcRenderer.invoke('query:list'),
 
-  saveQuery: (q: { id?: number; name: string; sqlText: string; tabOrder: number; viewState?: string | null }): Promise<SavedQuery> =>
+  saveQuery: (q: { id?: number; name: string; sqlText: string; tabOrder: number; viewState?: string | null; isOpen?: boolean }): Promise<SavedQuery> =>
     ipcRenderer.invoke('query:save', q),
 
   deleteQuery: (id: number): Promise<void> =>
@@ -125,29 +127,20 @@ const api = {
   reorderQueries: (ids: number[]): Promise<void> =>
     ipcRenderer.invoke('query:reorder', ids),
 
-  // ── Query Drafts ──────────────────────────────────────────────────────────────
-  listQueryDrafts: (): Promise<QueryDraft[]> =>
-    ipcRenderer.invoke('query:drafts:list'),
+  // ── Job versions ──────────────────────────────────────────────────────────────
+  listJobVersions: (type: JobType, jobId: number): Promise<JobVersion[]> =>
+    ipcRenderer.invoke('job:versions:list', type, jobId),
 
-  upsertQueryDraft: (draft: Omit<QueryDraft, 'updatedAt'>): Promise<void> =>
-    ipcRenderer.invoke('query:drafts:upsert', draft),
+  /** Records a version of the job's current stored definition, or of `definition` when given. */
+  recordJobVersion: (type: JobType, jobId: number, reason: JobVersionReason, definition?: Record<string, unknown>): Promise<{ id: number; created: boolean } | null> =>
+    ipcRenderer.invoke('job:versions:record', type, jobId, reason, definition),
 
-  deleteQueryDraft: (tabKey: string): Promise<void> =>
-    ipcRenderer.invoke('query:drafts:delete', tabKey),
+  restoreJobVersion: (versionId: number): Promise<JobVersionRestoreResult> =>
+    ipcRenderer.invoke('job:versions:restore', versionId),
 
   /** Call after all drafts are saved during before-quit. Triggers the actual app exit. */
   notifyDraftsQuitReady: (): Promise<void> =>
     ipcRenderer.invoke('query:drafts:quit-ready'),
-
-  // ── Script Drafts ─────────────────────────────────────────────────────────────
-  listScriptDrafts: (): Promise<ScriptDraft[]> =>
-    ipcRenderer.invoke('script:drafts:list'),
-
-  upsertScriptDraft: (draft: Omit<ScriptDraft, 'updatedAt'>): Promise<void> =>
-    ipcRenderer.invoke('script:drafts:upsert', draft),
-
-  deleteScriptDraft: (draftKey: string): Promise<void> =>
-    ipcRenderer.invoke('script:drafts:delete', draftKey),
 
   /** Register a one-time listener for the main-process before-quit signal. Returns a cleanup fn. */
   onBeforeQuit: (cb: () => void): (() => void) => {
@@ -218,11 +211,8 @@ const api = {
   startExtract: (jobId: number): Promise<string> =>
     ipcRenderer.invoke('extract:start', jobId),
 
-  saveExtractJobDraft: (jobId: number, draft: ExtractJobInput): Promise<ExtractDraftSaveResult> =>
-    ipcRenderer.invoke('extract:draft:save', jobId, draft),
-
-  clearExtractJobDraft: (jobId: number): Promise<ExtractJob> =>
-    ipcRenderer.invoke('extract:draft:clear', jobId),
+  updateExtractJob: (jobId: number, input: ExtractJobInput): Promise<ExtractJobUpdateResult> =>
+    ipcRenderer.invoke('extract:update', jobId, input),
 
   // ── Write-back Jobs ──────────────────────────────────────────────────────────
   listWritebackJobs: (): Promise<WritebackJob[]> =>
@@ -246,11 +236,8 @@ const api = {
   startWriteback: (jobId: number): Promise<string> =>
     ipcRenderer.invoke('writeback:start', jobId),
 
-  saveWritebackJobDraft: (jobId: number, draft: WritebackJobInput): Promise<WritebackDraftSaveResult> =>
-    ipcRenderer.invoke('writeback:draft:save', jobId, draft),
-
-  clearWritebackJobDraft: (jobId: number): Promise<WritebackJob> =>
-    ipcRenderer.invoke('writeback:draft:clear', jobId),
+  updateWritebackJob: (jobId: number, input: WritebackJobInput): Promise<WritebackJobUpdateResult> =>
+    ipcRenderer.invoke('writeback:update', jobId, input),
 
   // ── Exec-table access (REST writeback) ───────────────────────────────────────
   /** Polling endpoint: returns total/queued/succeeded/failed counts from the exec table. */

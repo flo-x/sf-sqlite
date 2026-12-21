@@ -151,16 +151,12 @@ export interface ExtractJob {
   additionalIndexes: string[]  // extra columns to index after the job runs
   comment: string | null
   createdAt: string
-  updatedAt: string  // timestamp of the last *explicit* Save, unaffected by draft autosaves
-  /** True when an auto-saved draft exists; all other fields above already reflect the draft (draft-if-present, else saved). */
-  hasDraft: boolean
-  /** Result of the last (silent) draft validation. Null when there's no draft. */
-  draftValid: boolean | null
-  /** Error message from the last draft validation, if draftValid is false. */
-  draftError: string | null
+  updatedAt: string  // timestamp of the last edit
+  /** Why this job can't run in its current configuration (computed when jobs are listed), or null if it is valid. */
+  validationError: string | null
 }
 
-export type ExtractJobInput = Omit<ExtractJob, 'id' | 'createdAt' | 'updatedAt' | 'hasDraft' | 'draftValid' | 'draftError'>
+export type ExtractJobInput = Omit<ExtractJob, 'id' | 'createdAt' | 'updatedAt' | 'validationError'>
 
 export interface RunHistoryEntry {
   id: number
@@ -171,6 +167,8 @@ export interface RunHistoryEntry {
   rowsLoaded: number | null
   durationMs: number | null
   errorMsg: string | null
+  /** Job version (definition snapshot) this run executed, when known. */
+  versionId: number | null
 }
 
 export interface FieldMapping {
@@ -200,26 +198,22 @@ export interface WritebackJob {
   customHeaders: string | null
   comment: string | null
   createdAt: string
-  updatedAt: string  // timestamp of the last *explicit* Save, unaffected by draft autosaves
-  /** True when an auto-saved draft exists; all other fields above already reflect the draft (draft-if-present, else saved). */
-  hasDraft: boolean
-  /** Result of the last (silent) draft validation. Null when there's no draft. */
-  draftValid: boolean | null
-  /** Error message from the last draft validation, if draftValid is false. */
-  draftError: string | null
+  updatedAt: string  // timestamp of the last edit
+  /** Why this job can't run in its current configuration (computed when jobs are listed), or null if it is valid. */
+  validationError: string | null
 }
 
-export type WritebackJobInput = Omit<WritebackJob, 'id' | 'createdAt' | 'updatedAt' | 'hasDraft' | 'draftValid' | 'draftError'>
+export type WritebackJobInput = Omit<WritebackJob, 'id' | 'createdAt' | 'updatedAt' | 'validationError'>
 
-/** Response to an extract-job draft autosave: the patched effective job, plus the freshly computed validation result. */
-export interface ExtractDraftSaveResult {
+/** Response to an extract-job auto-save: the updated job, plus its validation result. */
+export interface ExtractJobUpdateResult {
   job: ExtractJob
   valid: boolean
   error: string | null
 }
 
-/** Response to a writeback-job draft autosave: the patched effective job, plus the freshly computed validation result. */
-export interface WritebackDraftSaveResult {
+/** Response to a writeback-job auto-save: the updated job, plus its validation result. */
+export interface WritebackJobUpdateResult {
   job: WritebackJob
   valid: boolean
   error: string | null
@@ -251,7 +245,32 @@ export interface WritebackRunEntry {
   durationMs: number | null
   errorMsg: string | null
   useBulkApi: boolean
+  /** Job version (definition snapshot) this run executed, when known. */
+  versionId: number | null
 }
+
+export type JobType = 'extract' | 'writeback'
+
+/** Why a job version was recorded. */
+/** `before-revert` is only kept for versions recorded before Revert was removed. */
+export type JobVersionReason = 'run' | 'save' | 'quit' | 'before-restore' | 'before-revert' | 'before-change'
+
+/** Snapshot of a job's editable definition at a point in time (see `ExtractJobInput` / `WritebackJobInput`). */
+export interface JobVersion {
+  id: number
+  jobType: JobType
+  jobId: number
+  snapshot: Record<string, unknown>
+  reason: JobVersionReason
+  createdAt: string
+  /** Number of runs that executed this version. */
+  runCount: number
+}
+
+/** Result of restoring a version: the job with the version's configuration applied, plus its validation result. */
+export type JobVersionRestoreResult =
+  | { jobType: 'extract'; job: ExtractJob; valid: boolean; error: string | null }
+  | { jobType: 'writeback'; job: WritebackJob; valid: boolean; error: string | null }
 
 export interface SavedQuery {
   id: number
@@ -259,18 +278,9 @@ export interface SavedQuery {
   sqlText: string
   tabOrder: number
   viewState: string | null
+  /** True while the query is open as a tab in the Query Editor. */
+  isOpen: boolean
   createdAt: string
-  updatedAt: string
-}
-
-/** Auto-saved snapshot of an open query tab (separate from the manually saved version). */
-export interface QueryDraft {
-  tabKey: string
-  savedId: number | null
-  name: string
-  sqlText: string
-  tabOrder: number
-  viewState: string | null
   updatedAt: string
 }
 
@@ -321,20 +331,12 @@ export interface SavedScript {
   name: string
   language: ScriptLanguage
   code: string
+  viewState: string | null
   createdAt: string
   updatedAt: string
 }
 
-export type SavedScriptInput = Omit<SavedScript, 'id' | 'createdAt' | 'updatedAt'>
-
-export interface ScriptDraft {
-  draftKey: string         // 'new' for unsaved slot, String(savedId) for saved scripts
-  savedId: number | null
-  name: string
-  code: string
-  viewState: string | null
-  updatedAt: string
-}
+export type SavedScriptInput = Omit<SavedScript, 'id' | 'createdAt' | 'updatedAt' | 'viewState'> & { viewState?: string | null }
 
 export interface ScriptLog {
   level: 'log' | 'warn' | 'error'

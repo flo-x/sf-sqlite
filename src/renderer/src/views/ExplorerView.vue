@@ -918,7 +918,7 @@ async function openInQuery(): Promise<void> {
   if (!selectedTable.value) return
   if (!queryStore.initialized) {
     const queries = await window.api.listSavedQueries()
-    queryStore.loadFromSaved(queries)
+    queryStore.loadQueries(queries)
   }
   queryStore.newTab(selectedTable.value.name, `SELECT * FROM "${selectedTable.value.name}" LIMIT 100`)
   router.push('/query')

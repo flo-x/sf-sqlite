@@ -1,5 +1,6 @@
 import Database from 'better-sqlite3'
 import { join, dirname } from 'path'
+import { createHash } from 'crypto'
 import { mkdirSync, writeFileSync, existsSync, readFileSync, createReadStream, createWriteStream } from 'fs'
 import type { WriteStream } from 'fs'
 import { rename, unlink } from 'fs/promises'
@@ -15,14 +16,16 @@ import type {
   WritebackJobInput,
   WritebackRunEntry,
   SavedQuery,
-  QueryDraft,
-  ScriptDraft,
   FieldDescriptor,
   SavedScript,
   SavedScriptInput,
   DatabaseWasteInfo,
-  ExtractDraftSaveResult,
-  WritebackDraftSaveResult
+  ExtractJobUpdateResult,
+  WritebackJobUpdateResult,
+  JobType,
+  JobVersion,
+  JobVersionReason,
+  JobVersionRestoreResult
 } from '../shared/types'
 import { validateExtractJobInput, validateWritebackJobInput, isDuplicateExtractJobName, isDuplicateWritebackJobName } from '../shared/jobValidation'
 
@@ -82,6 +85,120 @@ export function setSetting(key: string, value: string): void {
 
 export function deleteSetting(key: string): void {
   getDb().prepare('DELETE FROM _sf_bridge_settings WHERE key = ?').run(key)
+}
+
+/**
+ * One-time migration: query/script drafts used to live in separate tables.
+ * Now there is a single copy of each query/script that is auto-saved. Fold any
+ * legacy draft rows into the main tables and drop the draft tables.
+ * Idempotent: does nothing once the draft tables are gone.
+ */
+function migrateLegacyDrafts(d: Database.Database): void {
+  const hasTable = (name: string): boolean =>
+    d.prepare(`SELECT 1 FROM sqlite_master WHERE type='table' AND name=?`).get(name) != null
+
+  const hasQueryDrafts = hasTable('_sf_bridge_query_drafts')
+  const hasScriptDrafts = hasTable('_sf_bridge_script_drafts')
+  if (!hasQueryDrafts && !hasScriptDrafts) return
+
+  const run = d.transaction(() => {
+    const now = new Date().toISOString()
+
+    if (hasQueryDrafts) {
+      const draftCols = (d.prepare(`PRAGMA table_info("_sf_bridge_query_drafts")`).all() as Array<{ name: string }>).map(c => c.name)
+      const viewStateExpr = draftCols.includes('view_state') ? 'view_state' : 'NULL AS view_state'
+      const drafts = d.prepare(
+        `SELECT saved_id, name, sql_text, tab_order, ${viewStateExpr} FROM _sf_bridge_query_drafts ORDER BY tab_order, rowid`
+      ).all() as Array<Record<string, unknown>>
+
+      if (drafts.length > 0) {
+        // Previously only tabs present in the drafts table were open.
+        d.prepare('UPDATE _sf_bridge_queries SET is_open = 0').run()
+      }
+      for (const dr of drafts) {
+        const savedId = dr.saved_id != null ? Number(dr.saved_id) : null
+        const exists = savedId != null && d.prepare('SELECT 1 FROM _sf_bridge_queries WHERE id=?').get(savedId) != null
+        if (exists) {
+          d.prepare('UPDATE _sf_bridge_queries SET name=?, sql_text=?, tab_order=?, view_state=?, is_open=1, updated_at=? WHERE id=?')
+            .run(dr.name as string, dr.sql_text as string, Number(dr.tab_order), (dr.view_state as string | null) ?? null, now, savedId)
+        } else if (String(dr.sql_text ?? '').trim() !== '') {
+          d.prepare('INSERT INTO _sf_bridge_queries (name, sql_text, tab_order, view_state, is_open, created_at, updated_at) VALUES (?,?,?,?,1,?,?)')
+            .run((dr.name as string) || 'Untitled Query', dr.sql_text as string, Number(dr.tab_order), (dr.view_state as string | null) ?? null, now, now)
+        }
+      }
+      d.exec('DROP TABLE _sf_bridge_query_drafts')
+    }
+
+    if (hasScriptDrafts) {
+      const drafts = d.prepare(
+        'SELECT saved_id, name, code, view_state FROM _sf_bridge_script_drafts ORDER BY updated_at'
+      ).all() as Array<Record<string, unknown>>
+      for (const dr of drafts) {
+        const savedId = dr.saved_id != null ? Number(dr.saved_id) : null
+        const exists = savedId != null && d.prepare('SELECT 1 FROM _sf_bridge_scripts WHERE id=?').get(savedId) != null
+        if (exists) {
+          d.prepare('UPDATE _sf_bridge_scripts SET name=?, code=?, view_state=?, updated_at=? WHERE id=?')
+            .run(dr.name as string, dr.code as string, (dr.view_state as string | null) ?? null, now, savedId)
+        } else if (String(dr.code ?? '').trim() !== '') {
+          d.prepare('INSERT INTO _sf_bridge_scripts (name, language, code, view_state, created_at, updated_at) VALUES (?,?,?,?,?,?)')
+            .run((dr.name as string) || 'Untitled Script', 'javascript', dr.code as string, (dr.view_state as string | null) ?? null, now, now)
+        }
+      }
+      d.exec('DROP TABLE _sf_bridge_script_drafts')
+    }
+  })
+  run()
+}
+
+/** Writes a job's editable fields into its columns, without validation. */
+function writeExtractConfig(d: Database.Database, id: number, job: ExtractJobInput, now: string): void {
+  d.prepare(
+    `UPDATE _sf_bridge_extract_jobs SET name=?, sf_object=?, fields=?, custom_expressions=?, where_clause=?, row_limit=?, dest_table=?, write_mode=?, soql_query=?, additional_indexes=?, comment=?, updated_at=? WHERE id=?`
+  ).run(job.name, job.sfObject, JSON.stringify(job.fields ?? []), JSON.stringify(job.customExpressions ?? []), job.whereClause ?? null, job.rowLimit ?? null, job.destTable, job.writeMode, job.soqlQuery ?? null, JSON.stringify(job.additionalIndexes ?? []), job.comment ?? null, now, id)
+}
+
+function writeWritebackConfig(d: Database.Database, id: number, job: WritebackJobInput, now: string): void {
+  d.prepare(
+    `UPDATE _sf_bridge_writeback_jobs SET name=?,sql_query=?,sf_object=?,operation=?,field_map=?,external_id_field=?,batch_size=?,threads=?,distribution_key=?,use_bulk_api=?,custom_headers=?,comment=?,updated_at=? WHERE id=?`
+  ).run(job.name, job.sqlQuery, job.sfObject, job.operation, JSON.stringify(job.fieldMap ?? []), job.externalIdField ?? null, job.batchSize ?? null, job.threads ?? null, job.distributionKey?.length ? JSON.stringify(job.distributionKey) : null, job.useBulkApi ? 1 : 0, job.customHeaders ?? null, job.comment ?? null, now, id)
+}
+
+/**
+ * One-time migration: jobs used to keep an auto-saved draft next to their saved
+ * columns. A job now has a single configuration, so a pending draft (which is what
+ * the job actually ran with) becomes the configuration. The last explicitly saved
+ * state is kept as a version first. The old draft columns are left in place, unused.
+ */
+function promoteLegacyJobDrafts(d: Database.Database): void {
+  const targets: Array<{ table: string; type: JobType }> = [
+    { table: '_sf_bridge_extract_jobs', type: 'extract' },
+    { table: '_sf_bridge_writeback_jobs', type: 'writeback' }
+  ]
+  for (const { table, type } of targets) {
+    const cols = (d.prepare(`PRAGMA table_info("${table}")`).all() as Array<{ name: string }>).map(c => c.name)
+    if (!cols.includes('draft_json')) {
+      continue
+    }
+    const rows = d.prepare(`SELECT * FROM ${table} WHERE draft_json IS NOT NULL`).all() as Array<Record<string, unknown>>
+    if (rows.length === 0) {
+      continue
+    }
+    const now = new Date().toISOString()
+    d.transaction(() => {
+      for (const r of rows) {
+        const id = Number(r.id)
+        const savedJob = type === 'extract' ? rowToExtractJob(r) : rowToWritebackJob(r)
+        recordJobVersion(type, id, savedJob as unknown as Record<string, unknown>, 'save')
+        const draft = JSON.parse(r.draft_json as string)
+        if (type === 'extract') {
+          writeExtractConfig(d, id, draft as ExtractJobInput, now)
+        } else {
+          writeWritebackConfig(d, id, draft as WritebackJobInput, now)
+        }
+        d.prepare(`UPDATE ${table} SET draft_json=NULL, draft_updated_at=NULL, draft_valid=NULL, draft_error=NULL WHERE id=?`).run(id)
+      }
+    })()
+  }
 }
 
 function initMetaTables(): void {
@@ -151,28 +268,21 @@ function initMetaTables(): void {
       sql_text   TEXT NOT NULL DEFAULT '',
       tab_order  INTEGER NOT NULL DEFAULT 0,
       view_state TEXT,
+      is_open    INTEGER NOT NULL DEFAULT 1,
       created_at TEXT NOT NULL,
       updated_at TEXT NOT NULL
     );
 
-    CREATE TABLE IF NOT EXISTS _sf_bridge_query_drafts (
-      tab_key    TEXT PRIMARY KEY,
-      saved_id   INTEGER,
-      name       TEXT NOT NULL DEFAULT '',
-      sql_text   TEXT NOT NULL DEFAULT '',
-      tab_order  INTEGER NOT NULL DEFAULT 0,
-      view_state TEXT,
-      updated_at TEXT NOT NULL
+    CREATE TABLE IF NOT EXISTS _sf_bridge_job_versions (
+      id            INTEGER PRIMARY KEY AUTOINCREMENT,
+      job_type      TEXT NOT NULL,
+      job_id        INTEGER NOT NULL,
+      snapshot_json TEXT NOT NULL,
+      content_hash  TEXT NOT NULL,
+      reason        TEXT NOT NULL,
+      created_at    TEXT NOT NULL
     );
-
-    CREATE TABLE IF NOT EXISTS _sf_bridge_script_drafts (
-      draft_key  TEXT PRIMARY KEY,
-      saved_id   INTEGER,
-      name       TEXT NOT NULL DEFAULT '',
-      code       TEXT NOT NULL DEFAULT '',
-      view_state TEXT,
-      updated_at TEXT NOT NULL
-    );
+    CREATE INDEX IF NOT EXISTS idx_sf_bridge_job_versions_job ON _sf_bridge_job_versions (job_type, job_id, id);
 
     CREATE TABLE IF NOT EXISTS _sf_bridge_settings (
       key   TEXT PRIMARY KEY,
@@ -184,6 +294,7 @@ function initMetaTables(): void {
       name        TEXT    NOT NULL DEFAULT 'Untitled Script',
       language    TEXT    NOT NULL DEFAULT 'javascript',
       code        TEXT    NOT NULL DEFAULT '',
+      view_state  TEXT,
       created_at  TEXT    NOT NULL DEFAULT (datetime('now')),
       updated_at  TEXT    NOT NULL DEFAULT (datetime('now'))
     );
@@ -258,6 +369,13 @@ function initMetaTables(): void {
   if (!wbRunCols.includes('use_bulk_api')) {
     d.exec(`ALTER TABLE _sf_bridge_writeback_run_history ADD COLUMN use_bulk_api INTEGER NOT NULL DEFAULT 0`)
   }
+  if (!wbRunCols.includes('version_id')) {
+    d.exec(`ALTER TABLE _sf_bridge_writeback_run_history ADD COLUMN version_id INTEGER`)
+  }
+  const exRunCols = (d.prepare(`PRAGMA table_info("_sf_bridge_run_history")`).all() as Array<{ name: string }>).map(c => c.name)
+  if (!exRunCols.includes('version_id')) {
+    d.exec(`ALTER TABLE _sf_bridge_run_history ADD COLUMN version_id INTEGER`)
+  }
   if (!wbRunCols.includes('duration_ms')) {
     d.exec(`ALTER TABLE _sf_bridge_writeback_run_history ADD COLUMN duration_ms INTEGER`)
   }
@@ -272,21 +390,15 @@ function initMetaTables(): void {
   if (!queryCols.includes('view_state')) {
     d.exec(`ALTER TABLE _sf_bridge_queries ADD COLUMN view_state TEXT`)
   }
-  const draftCols = (d.prepare(`PRAGMA table_info("_sf_bridge_query_drafts")`).all() as Array<{ name: string }>).map(c => c.name)
-  if (!draftCols.includes('view_state')) {
-    d.exec(`ALTER TABLE _sf_bridge_query_drafts ADD COLUMN view_state TEXT`)
+  if (!queryCols.includes('is_open')) {
+    d.exec(`ALTER TABLE _sf_bridge_queries ADD COLUMN is_open INTEGER NOT NULL DEFAULT 1`)
   }
-  // Job drafts: an auto-saved, silently-validated snapshot of a job's editable fields,
-  // kept separate from the explicitly-saved columns above until the user clicks Save.
-  for (const col of ['draft_json TEXT', 'draft_updated_at TEXT', 'draft_valid INTEGER', 'draft_error TEXT']) {
-    const [colName] = col.split(' ')
-    if (!extractCols.includes(colName)) {
-      d.exec(`ALTER TABLE _sf_bridge_extract_jobs ADD COLUMN ${col}`)
-    }
-    if (!wbCols.includes(colName)) {
-      d.exec(`ALTER TABLE _sf_bridge_writeback_jobs ADD COLUMN ${col}`)
-    }
+  const scriptCols = (d.prepare(`PRAGMA table_info("_sf_bridge_scripts")`).all() as Array<{ name: string }>).map(c => c.name)
+  if (!scriptCols.includes('view_state')) {
+    d.exec(`ALTER TABLE _sf_bridge_scripts ADD COLUMN view_state TEXT`)
   }
+  migrateLegacyDrafts(d)
+  promoteLegacyJobDrafts(d)
 }
 
 export function getDatabaseInfo(): TableInfo[] {
@@ -700,10 +812,24 @@ export function insertRows(tableName: string, columns: string[], rows: Record<st
 
 // ─── Extraction Jobs ─────────────────────────────────────────────────────────
 
-export function listExtractJobs(): ExtractJob[] {
-  return (getDb().prepare('SELECT * FROM _sf_bridge_extract_jobs ORDER BY updated_at DESC').all() as Array<Record<string, unknown>>).map(rowToExtractJob)
+/**
+ * Orders jobs so that, when two jobs conflict (e.g. the same name), the one edited most
+ * recently is the one reported as invalid and the older one keeps working.
+ */
+function isOlderJob(a: { updatedAt: string; id: number }, b: { updatedAt: string; id: number }): boolean {
+  return a.updatedAt < b.updatedAt || (a.updatedAt === b.updatedAt && a.id < b.id)
 }
 
+/** Lists extract jobs. `validationError` is computed here, at read time, for every job. */
+export function listExtractJobs(): ExtractJob[] {
+  const jobs = (getDb().prepare('SELECT * FROM _sf_bridge_extract_jobs ORDER BY updated_at DESC').all() as Array<Record<string, unknown>>).map(rowToExtractJob)
+  for (const j of jobs) {
+    j.validationError = validateExtractJobInput(j, j.id, jobs.filter((o) => o.id !== j.id && isOlderJob(o, j)))
+  }
+  return jobs
+}
+
+/** Creates a new extract job (validated), or replaces an existing one's configuration (validated). */
 export function saveExtractJob(job: ExtractJobInput): ExtractJob {
   const d = getDb()
   const now = new Date().toISOString()
@@ -712,45 +838,45 @@ export function saveExtractJob(job: ExtractJobInput): ExtractJob {
   if (validationError) throw new Error(validationError)
   const customExprs = JSON.stringify(job.customExpressions ?? [])
   const existing = existingId != null ? d.prepare('SELECT id FROM _sf_bridge_extract_jobs WHERE id = ?').get(existingId) : undefined
-  if (existing) {
-    // Explicit Save always promotes the current fields into the saved columns and
-    // clears any draft, since the draft is now redundant with what was just saved.
-    d.prepare(
-      `UPDATE _sf_bridge_extract_jobs SET name=?, sf_object=?, fields=?, custom_expressions=?, where_clause=?, row_limit=?, dest_table=?, write_mode=?, soql_query=?, additional_indexes=?, comment=?, updated_at=?, draft_json=NULL, draft_updated_at=NULL, draft_valid=NULL, draft_error=NULL WHERE id=?`
-    ).run(job.name, job.sfObject, JSON.stringify(job.fields), customExprs, job.whereClause ?? null, job.rowLimit ?? null, job.destTable, job.writeMode, job.soqlQuery ?? null, JSON.stringify(job.additionalIndexes ?? []), job.comment ?? null, now, existingId)
-    return rowToExtractJob(getDb().prepare('SELECT * FROM _sf_bridge_extract_jobs WHERE id=?').get(existingId) as Record<string, unknown>)
+  let id: number
+  if (existing && existingId != null) {
+    writeExtractConfig(d, existingId, job, now)
+    id = existingId
+  } else {
+    const info = d.prepare(
+      `INSERT INTO _sf_bridge_extract_jobs (name,sf_object,fields,custom_expressions,where_clause,row_limit,dest_table,write_mode,soql_query,additional_indexes,comment,created_at,updated_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)`
+    ).run(job.name, job.sfObject, JSON.stringify(job.fields), customExprs, job.whereClause ?? null, job.rowLimit ?? null, job.destTable, job.writeMode, job.soqlQuery ?? null, JSON.stringify(job.additionalIndexes ?? []), job.comment ?? null, now, now)
+    id = Number(info.lastInsertRowid)
   }
-  const info = d.prepare(
-    `INSERT INTO _sf_bridge_extract_jobs (name,sf_object,fields,custom_expressions,where_clause,row_limit,dest_table,write_mode,soql_query,additional_indexes,comment,created_at,updated_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)`
-  ).run(job.name, job.sfObject, JSON.stringify(job.fields), customExprs, job.whereClause ?? null, job.rowLimit ?? null, job.destTable, job.writeMode, job.soqlQuery ?? null, JSON.stringify(job.additionalIndexes ?? []), job.comment ?? null, now, now)
-  return rowToExtractJob(d.prepare('SELECT * FROM _sf_bridge_extract_jobs WHERE id=?').get(info.lastInsertRowid) as Record<string, unknown>)
+  return recordSavedVersion('extract', requireJob(listExtractJobs(), id))
+}
+
+function requireJob<T extends { id: number }>(jobs: T[], id: number): T {
+  const job = jobs.find((j) => j.id === id)
+  if (!job) {
+    throw new Error(`Job ${id} not found`)
+  }
+  return job
 }
 
 /**
- * Autosaves the draft snapshot of an existing extract job's editable fields, separate
- * from its saved columns. Silently (re)computes and stores a validation stamp so
- * execution paths can cheaply check it without re-running validation every time.
+ * Auto-saves an existing extract job's configuration straight into its columns. The
+ * input is stored as-is, even if invalid (e.g. a duplicate name while typing); the
+ * returned job carries its `validationError`, and running an invalid job is refused.
  */
-export function saveExtractJobDraft(jobId: number, draft: ExtractJobInput): ExtractDraftSaveResult {
+export function updateExtractJob(jobId: number, input: ExtractJobInput): ExtractJobUpdateResult {
   const d = getDb()
-  const siblings = listExtractJobs().filter((j) => j.id !== jobId)
-  const error = validateExtractJobInput(draft, jobId, siblings)
-  const now = new Date().toISOString()
-  d.prepare(
-    `UPDATE _sf_bridge_extract_jobs SET draft_json=?, draft_updated_at=?, draft_valid=?, draft_error=? WHERE id=?`
-  ).run(JSON.stringify(draft), now, error ? 0 : 1, error, jobId)
-  const job = rowToExtractJob(d.prepare('SELECT * FROM _sf_bridge_extract_jobs WHERE id=?').get(jobId) as Record<string, unknown>)
-  return { job, valid: !error, error }
-}
-
-/** Discards an extract job's draft, reverting the effective version back to what was last explicitly saved. */
-export function clearExtractJobDraft(jobId: number): ExtractJob {
-  getDb().prepare(`UPDATE _sf_bridge_extract_jobs SET draft_json=NULL, draft_updated_at=NULL, draft_valid=NULL, draft_error=NULL WHERE id=?`).run(jobId)
-  return rowToExtractJob(getDb().prepare('SELECT * FROM _sf_bridge_extract_jobs WHERE id=?').get(jobId) as Record<string, unknown>)
+  if (!d.prepare('SELECT id FROM _sf_bridge_extract_jobs WHERE id = ?').get(jobId)) {
+    throw new Error(`Extract job ${jobId} not found`)
+  }
+  writeExtractConfig(d, jobId, input, new Date().toISOString())
+  const job = requireJob(listExtractJobs(), jobId)
+  return { job, valid: !job.validationError, error: job.validationError }
 }
 
 export function deleteExtractJob(jobId: number): void {
   getDb().prepare('DELETE FROM _sf_bridge_extract_jobs WHERE id=?').run(jobId)
+  deleteJobVersions('extract', jobId)
 }
 
 /** Finds the first "<name> (copy)", "<name> (copy2)", "<name> (copy3)", ... that `isDuplicate` accepts as free. */
@@ -777,10 +903,10 @@ export function getRunHistory(jobId: number): RunHistoryEntry[] {
   return (getDb().prepare('SELECT * FROM _sf_bridge_run_history WHERE job_id=? ORDER BY started_at DESC').all(jobId) as Array<Record<string, unknown>>).map(rowToRunHistory)
 }
 
-export function startRunHistory(jobId: number): number {
+export function startRunHistory(jobId: number, versionId: number | null = null): number {
   const info = getDb().prepare(
-    `INSERT INTO _sf_bridge_run_history (job_id,started_at,status) VALUES (?,?,?)`
-  ).run(jobId, new Date().toISOString(), 'running')
+    `INSERT INTO _sf_bridge_run_history (job_id,started_at,status,version_id) VALUES (?,?,?,?)`
+  ).run(jobId, new Date().toISOString(), 'running', versionId)
   return Number(info.lastInsertRowid)
 }
 
@@ -792,10 +918,16 @@ export function finishRunHistory(runHistId: number, status: 'success' | 'error' 
 
 // ─── Write-back Jobs ──────────────────────────────────────────────────────────
 
+/** Lists writeback jobs. `validationError` is computed here, at read time, for every job. */
 export function listWritebackJobs(): WritebackJob[] {
-  return (getDb().prepare('SELECT * FROM _sf_bridge_writeback_jobs ORDER BY updated_at DESC').all() as Array<Record<string, unknown>>).map(rowToWritebackJob)
+  const jobs = (getDb().prepare('SELECT * FROM _sf_bridge_writeback_jobs ORDER BY updated_at DESC').all() as Array<Record<string, unknown>>).map(rowToWritebackJob)
+  for (const j of jobs) {
+    j.validationError = validateWritebackJobInput(j, j.id, jobs.filter((o) => o.id !== j.id && isOlderJob(o, j)))
+  }
+  return jobs
 }
 
+/** Creates a new writeback job (validated), or replaces an existing one's configuration (validated). */
 export function saveWritebackJob(job: WritebackJobInput): WritebackJob {
   const d = getDb()
   const now = new Date().toISOString()
@@ -803,45 +935,37 @@ export function saveWritebackJob(job: WritebackJobInput): WritebackJob {
   const validationError = validateWritebackJobInput(job, existingId, listWritebackJobs())
   if (validationError) throw new Error(validationError)
   const existing = existingId != null ? d.prepare('SELECT id FROM _sf_bridge_writeback_jobs WHERE id=?').get(existingId) : undefined
-  if (existing) {
-    // Explicit Save always promotes the current fields into the saved columns and
-    // clears any draft, since the draft is now redundant with what was just saved.
-    d.prepare(
-      `UPDATE _sf_bridge_writeback_jobs SET name=?,sql_query=?,sf_object=?,operation=?,field_map=?,external_id_field=?,batch_size=?,threads=?,distribution_key=?,use_bulk_api=?,custom_headers=?,comment=?,updated_at=?,draft_json=NULL,draft_updated_at=NULL,draft_valid=NULL,draft_error=NULL WHERE id=?`
-    ).run(job.name, job.sqlQuery, job.sfObject, job.operation, JSON.stringify(job.fieldMap), job.externalIdField ?? null, job.batchSize ?? null, job.threads ?? null, job.distributionKey?.length ? JSON.stringify(job.distributionKey) : null, job.useBulkApi ? 1 : 0, job.customHeaders ?? null, job.comment ?? null, now, existingId)
-    return rowToWritebackJob(d.prepare('SELECT * FROM _sf_bridge_writeback_jobs WHERE id=?').get(existingId) as Record<string, unknown>)
+  let id: number
+  if (existing && existingId != null) {
+    writeWritebackConfig(d, existingId, job, now)
+    id = existingId
+  } else {
+    const info = d.prepare(
+      `INSERT INTO _sf_bridge_writeback_jobs (name,sql_query,sf_object,operation,field_map,external_id_field,batch_size,threads,distribution_key,use_bulk_api,custom_headers,comment,created_at,updated_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)`
+    ).run(job.name, job.sqlQuery, job.sfObject, job.operation, JSON.stringify(job.fieldMap), job.externalIdField ?? null, job.batchSize ?? null, job.threads ?? null, job.distributionKey?.length ? JSON.stringify(job.distributionKey) : null, job.useBulkApi ? 1 : 0, job.customHeaders ?? null, job.comment ?? null, now, now)
+    id = Number(info.lastInsertRowid)
   }
-  const info = d.prepare(
-    `INSERT INTO _sf_bridge_writeback_jobs (name,sql_query,sf_object,operation,field_map,external_id_field,batch_size,threads,distribution_key,use_bulk_api,custom_headers,comment,created_at,updated_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)`
-  ).run(job.name, job.sqlQuery, job.sfObject, job.operation, JSON.stringify(job.fieldMap), job.externalIdField ?? null, job.batchSize ?? null, job.threads ?? null, job.distributionKey?.length ? JSON.stringify(job.distributionKey) : null, job.useBulkApi ? 1 : 0, job.customHeaders ?? null, job.comment ?? null, now, now)
-  return rowToWritebackJob(d.prepare('SELECT * FROM _sf_bridge_writeback_jobs WHERE id=?').get(info.lastInsertRowid) as Record<string, unknown>)
+  return recordSavedVersion('writeback', requireJob(listWritebackJobs(), id))
 }
 
 /**
- * Autosaves the draft snapshot of an existing writeback job's editable fields, separate
- * from its saved columns. Silently (re)computes and stores a validation stamp so
- * execution paths can cheaply check it without re-running validation every time.
+ * Auto-saves an existing writeback job's configuration straight into its columns. The
+ * input is stored as-is, even if invalid; the returned job carries its `validationError`,
+ * and running an invalid job is refused.
  */
-export function saveWritebackJobDraft(jobId: number, draft: WritebackJobInput): WritebackDraftSaveResult {
+export function updateWritebackJob(jobId: number, input: WritebackJobInput): WritebackJobUpdateResult {
   const d = getDb()
-  const siblings = listWritebackJobs().filter((j) => j.id !== jobId)
-  const error = validateWritebackJobInput(draft, jobId, siblings)
-  const now = new Date().toISOString()
-  d.prepare(
-    `UPDATE _sf_bridge_writeback_jobs SET draft_json=?, draft_updated_at=?, draft_valid=?, draft_error=? WHERE id=?`
-  ).run(JSON.stringify(draft), now, error ? 0 : 1, error, jobId)
-  const job = rowToWritebackJob(d.prepare('SELECT * FROM _sf_bridge_writeback_jobs WHERE id=?').get(jobId) as Record<string, unknown>)
-  return { job, valid: !error, error }
-}
-
-/** Discards a writeback job's draft, reverting the effective version back to what was last explicitly saved. */
-export function clearWritebackJobDraft(jobId: number): WritebackJob {
-  getDb().prepare(`UPDATE _sf_bridge_writeback_jobs SET draft_json=NULL, draft_updated_at=NULL, draft_valid=NULL, draft_error=NULL WHERE id=?`).run(jobId)
-  return rowToWritebackJob(getDb().prepare('SELECT * FROM _sf_bridge_writeback_jobs WHERE id=?').get(jobId) as Record<string, unknown>)
+  if (!d.prepare('SELECT id FROM _sf_bridge_writeback_jobs WHERE id = ?').get(jobId)) {
+    throw new Error(`Writeback job ${jobId} not found`)
+  }
+  writeWritebackConfig(d, jobId, input, new Date().toISOString())
+  const job = requireJob(listWritebackJobs(), jobId)
+  return { job, valid: !job.validationError, error: job.validationError }
 }
 
 export function deleteWritebackJob(jobId: number): void {
   getDb().prepare('DELETE FROM _sf_bridge_writeback_jobs WHERE id=?').run(jobId)
+  deleteJobVersions('writeback', jobId)
 }
 
 export function duplicateWritebackJob(jobId: number): WritebackJob {
@@ -858,10 +982,10 @@ export function getWritebackRunHistory(jobId: number): WritebackRunEntry[] {
   return (getDb().prepare('SELECT * FROM _sf_bridge_writeback_run_history WHERE job_id=? ORDER BY started_at DESC').all(jobId) as Array<Record<string, unknown>>).map(rowToWritebackRun)
 }
 
-export function startWritebackRunHistory(jobId: number, useBulkApi: boolean): number {
+export function startWritebackRunHistory(jobId: number, useBulkApi: boolean, versionId: number | null = null): number {
   const info = getDb().prepare(
-    `INSERT INTO _sf_bridge_writeback_run_history (job_id,started_at,status,use_bulk_api) VALUES (?,?,?,?)`
-  ).run(jobId, new Date().toISOString(), 'running', useBulkApi ? 1 : 0)
+    `INSERT INTO _sf_bridge_writeback_run_history (job_id,started_at,status,use_bulk_api,version_id) VALUES (?,?,?,?,?)`
+  ).run(jobId, new Date().toISOString(), 'running', useBulkApi ? 1 : 0, versionId)
   return Number(info.lastInsertRowid)
 }
 
@@ -934,14 +1058,15 @@ export function listSavedQueries(): SavedQuery[] {
   return (getDb().prepare('SELECT * FROM _sf_bridge_queries ORDER BY tab_order, id').all() as Array<Record<string, unknown>>).map(rowToSavedQuery)
 }
 
-export function saveQuery(q: { id?: number; name: string; sqlText: string; tabOrder: number; viewState?: string | null }): SavedQuery {
+export function saveQuery(q: { id?: number; name: string; sqlText: string; tabOrder: number; viewState?: string | null; isOpen?: boolean }): SavedQuery {
   const d = getDb()
   const now = new Date().toISOString()
+  const isOpen = q.isOpen === false ? 0 : 1
   if (q.id) {
-    d.prepare('UPDATE _sf_bridge_queries SET name=?,sql_text=?,tab_order=?,view_state=?,updated_at=? WHERE id=?').run(q.name, q.sqlText, q.tabOrder, q.viewState ?? null, now, q.id)
+    d.prepare('UPDATE _sf_bridge_queries SET name=?,sql_text=?,tab_order=?,view_state=?,is_open=?,updated_at=? WHERE id=?').run(q.name, q.sqlText, q.tabOrder, q.viewState ?? null, isOpen, now, q.id)
     return rowToSavedQuery(d.prepare('SELECT * FROM _sf_bridge_queries WHERE id=?').get(q.id) as Record<string, unknown>)
   }
-  const info = d.prepare('INSERT INTO _sf_bridge_queries (name,sql_text,tab_order,view_state,created_at,updated_at) VALUES (?,?,?,?,?,?)').run(q.name, q.sqlText, q.tabOrder, q.viewState ?? null, now, now)
+  const info = d.prepare('INSERT INTO _sf_bridge_queries (name,sql_text,tab_order,view_state,is_open,created_at,updated_at) VALUES (?,?,?,?,?,?,?)').run(q.name, q.sqlText, q.tabOrder, q.viewState ?? null, isOpen, now, now)
   return rowToSavedQuery(d.prepare('SELECT * FROM _sf_bridge_queries WHERE id=?').get(info.lastInsertRowid) as Record<string, unknown>)
 }
 
@@ -958,86 +1083,170 @@ export function reorderQueries(orderedIds: number[]): void {
   update()
 }
 
-// ─── Query Drafts ─────────────────────────────────────────────────────────────
+// ─── Job Versions ─────────────────────────────────────────────────────────────
+// Automatic history of a job's definition. A version is recorded on every run and
+// on Save and before risky actions (restore, resetting fields), but only when it differs
+// from the most recent stored version of that job.
 
-export function listQueryDrafts(): QueryDraft[] {
-  return (
-    getDb()
-      .prepare('SELECT * FROM _sf_bridge_query_drafts ORDER BY tab_order, rowid')
-      .all() as Array<Record<string, unknown>>
-  ).map(rowToQueryDraft)
-}
+const MAX_VERSIONS_PER_JOB = 100
 
-export function upsertQueryDraft(draft: Omit<QueryDraft, 'updatedAt'>): void {
-  const now = new Date().toISOString()
-  getDb()
-    .prepare(
-      `INSERT INTO _sf_bridge_query_drafts (tab_key, saved_id, name, sql_text, tab_order, view_state, updated_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?)
-       ON CONFLICT(tab_key) DO UPDATE SET
-         saved_id   = excluded.saved_id,
-         name       = excluded.name,
-         sql_text   = excluded.sql_text,
-         tab_order  = excluded.tab_order,
-         view_state = excluded.view_state,
-         updated_at = excluded.updated_at`
-    )
-    .run(draft.tabKey, draft.savedId ?? null, draft.name, draft.sqlText, draft.tabOrder, draft.viewState ?? null, now)
-}
+const EXTRACT_VERSION_KEYS = [
+  'name', 'comment', 'sfObject', 'fields', 'customExpressions', 'whereClause', 'rowLimit',
+  'destTable', 'writeMode', 'soqlQuery', 'additionalIndexes'
+] as const
+const WRITEBACK_VERSION_KEYS = [
+  'name', 'comment', 'sqlQuery', 'sfObject', 'operation', 'fieldMap', 'externalIdField', 'batchSize',
+  'threads', 'distributionKey', 'useBulkApi', 'customHeaders'
+] as const
 
-export function deleteQueryDraft(tabKey: string): void {
-  getDb().prepare('DELETE FROM _sf_bridge_query_drafts WHERE tab_key = ?').run(tabKey)
-}
+const VERSION_NULLABLE_STRING_KEYS = new Set(['comment', 'whereClause', 'soqlQuery', 'customHeaders', 'externalIdField'])
 
-export function clearQueryDrafts(): void {
-  getDb().prepare('DELETE FROM _sf_bridge_query_drafts').run()
-}
-
-// ─── Script Drafts ────────────────────────────────────────────────────────────
-
-export function listScriptDrafts(): ScriptDraft[] {
-  return (
-    getDb()
-      .prepare('SELECT * FROM _sf_bridge_script_drafts ORDER BY updated_at DESC')
-      .all() as Array<Record<string, unknown>>
-  ).map(rowToScriptDraft)
-}
-
-export function upsertScriptDraft(draft: Omit<ScriptDraft, 'updatedAt'>): void {
-  const now = new Date().toISOString()
-  getDb()
-    .prepare(
-      `INSERT INTO _sf_bridge_script_drafts (draft_key, saved_id, name, code, view_state, updated_at)
-       VALUES (?, ?, ?, ?, ?, ?)
-       ON CONFLICT(draft_key) DO UPDATE SET
-         saved_id   = excluded.saved_id,
-         name       = excluded.name,
-         code       = excluded.code,
-         view_state = excluded.view_state,
-         updated_at = excluded.updated_at`
-    )
-    .run(draft.draftKey, draft.savedId ?? null, draft.name, draft.code, draft.viewState ?? null, now)
-}
-
-export function deleteScriptDraft(draftKey: string): void {
-  getDb().prepare('DELETE FROM _sf_bridge_script_drafts WHERE draft_key = ?').run(draftKey)
-}
-
-function rowToScriptDraft(r: Record<string, unknown>): ScriptDraft {
-  return {
-    draftKey: r.draft_key as string,
-    savedId: r.saved_id != null ? Number(r.saved_id) : null,
-    name: r.name as string,
-    code: r.code as string,
-    viewState: (r.view_state as string | null) ?? null,
-    updatedAt: r.updated_at as string
+/** Picks only the editable definition fields (drops ids, timestamps, validation state). */
+function pickVersionSnapshot(type: JobType, source: Record<string, unknown>): Record<string, unknown> {
+  const keys: readonly string[] = type === 'extract' ? EXTRACT_VERSION_KEYS : WRITEBACK_VERSION_KEYS
+  const out: Record<string, unknown> = {}
+  for (const k of keys) {
+    let v = source[k] === undefined ? null : source[k]
+    // Normalise "empty" values so the same definition always produces the same hash,
+    // whether it came from a stored row or from a form payload.
+    if (v === '' && VERSION_NULLABLE_STRING_KEYS.has(k)) {
+      v = null
+    }
+    if (k === 'distributionKey' && Array.isArray(v) && v.length === 0) {
+      v = null
+    }
+    out[k] = v
   }
+  return out
+}
+
+function hashSnapshot(snapshot: Record<string, unknown>): string {
+  // Keys are always inserted in the same fixed order by pickVersionSnapshot, so plain stringify is canonical.
+  return createHash('sha256').update(JSON.stringify(snapshot)).digest('hex')
+}
+
+function rowToJobVersion(r: Record<string, unknown>): JobVersion {
+  return {
+    id: Number(r.id),
+    jobType: r.job_type as JobType,
+    jobId: Number(r.job_id),
+    snapshot: JSON.parse(r.snapshot_json as string) as Record<string, unknown>,
+    reason: r.reason as JobVersionReason,
+    createdAt: r.created_at as string,
+    runCount: r.run_count != null ? Number(r.run_count) : 0
+  }
+}
+
+const JOB_VERSION_SELECT = `
+  SELECT v.*,
+    (SELECT COUNT(*) FROM _sf_bridge_run_history h WHERE v.job_type = 'extract' AND h.version_id = v.id)
+    + (SELECT COUNT(*) FROM _sf_bridge_writeback_run_history w WHERE v.job_type = 'writeback' AND w.version_id = v.id) AS run_count
+  FROM _sf_bridge_job_versions v`
+
+export function getJobVersion(versionId: number): JobVersion | null {
+  const row = getDb().prepare(`${JOB_VERSION_SELECT} WHERE v.id = ?`).get(versionId) as Record<string, unknown> | undefined
+  return row ? rowToJobVersion(row) : null
+}
+
+export function listJobVersions(type: JobType, jobId: number): JobVersion[] {
+  return (getDb().prepare(`${JOB_VERSION_SELECT} WHERE v.job_type = ? AND v.job_id = ? ORDER BY v.id DESC`).all(type, jobId) as Array<Record<string, unknown>>).map(rowToJobVersion)
+}
+
+/**
+ * Records a version of the job definition `source` (any object carrying the editable
+ * fields, e.g. an effective ExtractJob or a form payload). Returns the id of the
+ * version that now represents this definition: a new one, or the latest existing one
+ * when nothing changed since.
+ */
+export function recordJobVersion(type: JobType, jobId: number, source: Record<string, unknown>, reason: JobVersionReason): { id: number; created: boolean } {
+  const d = getDb()
+  const snapshot = pickVersionSnapshot(type, source)
+  const hash = hashSnapshot(snapshot)
+  const latest = d.prepare('SELECT id, content_hash FROM _sf_bridge_job_versions WHERE job_type=? AND job_id=? ORDER BY id DESC LIMIT 1').get(type, jobId) as { id: number; content_hash: string } | undefined
+  if (latest && latest.content_hash === hash) {
+    return { id: Number(latest.id), created: false }
+  }
+  const info = d.prepare(
+    'INSERT INTO _sf_bridge_job_versions (job_type, job_id, snapshot_json, content_hash, reason, created_at) VALUES (?,?,?,?,?,?)'
+  ).run(type, jobId, JSON.stringify(snapshot), hash, reason, new Date().toISOString())
+  pruneJobVersions(type, jobId)
+  return { id: Number(info.lastInsertRowid), created: true }
+}
+
+/** Records a version for a job that was just explicitly saved, and returns the job unchanged. */
+function recordSavedVersion<T extends ExtractJob | WritebackJob>(type: JobType, job: T): T {
+  try {
+    recordJobVersion(type, job.id, job as unknown as Record<string, unknown>, 'save')
+  } catch (err) {
+    console.error('Failed to record job version', err)
+  }
+  return job
+}
+
+/** Keeps the newest versions of a job, plus any version that a run in the history still points at. */
+function pruneJobVersions(type: JobType, jobId: number): void {
+  getDb().prepare(
+    `DELETE FROM _sf_bridge_job_versions
+     WHERE job_type = ? AND job_id = ?
+       AND id NOT IN (SELECT id FROM _sf_bridge_job_versions WHERE job_type = ? AND job_id = ? ORDER BY id DESC LIMIT ?)
+       AND id NOT IN (SELECT version_id FROM _sf_bridge_run_history WHERE version_id IS NOT NULL)
+       AND id NOT IN (SELECT version_id FROM _sf_bridge_writeback_run_history WHERE version_id IS NOT NULL)`
+  ).run(type, jobId, type, jobId, MAX_VERSIONS_PER_JOB)
+}
+
+function deleteJobVersions(type: JobType, jobId: number): void {
+  getDb().prepare('DELETE FROM _sf_bridge_job_versions WHERE job_type = ? AND job_id = ?').run(type, jobId)
+}
+
+/** Records the current configuration of a stored job. Returns null if the job doesn't exist. */
+export function recordCurrentJobVersion(type: JobType, jobId: number, reason: JobVersionReason): { id: number; created: boolean } | null {
+  const job = type === 'extract'
+    ? listExtractJobs().find((j) => j.id === jobId)
+    : listWritebackJobs().find((j) => j.id === jobId)
+  if (!job) {
+    return null
+  }
+  return recordJobVersion(type, jobId, job as unknown as Record<string, unknown>, reason)
+}
+
+/** Records a 'quit' version for every job whose configuration differs from its latest version. Best-effort. */
+export function recordQuitVersions(): void {
+  try {
+    for (const j of listExtractJobs()) {
+      recordJobVersion('extract', j.id, j as unknown as Record<string, unknown>, 'quit')
+    }
+    for (const j of listWritebackJobs()) {
+      recordJobVersion('writeback', j.id, j as unknown as Record<string, unknown>, 'quit')
+    }
+  } catch {
+    // never block quitting on versioning
+  }
+}
+
+/**
+ * Restores a version into its job. The current definition is recorded first (so the
+ * restore itself can be undone), then the version's fields become the job's
+ * configuration. If they are no longer valid (e.g. a name now taken by another job)
+ * the returned job carries a `validationError`. Throws if the version no longer exists.
+ */
+export function restoreJobVersion(versionId: number): JobVersionRestoreResult {
+  const version = getJobVersion(versionId)
+  if (!version) {
+    throw new Error('This version no longer exists.')
+  }
+  recordCurrentJobVersion(version.jobType, version.jobId, 'before-restore')
+  if (version.jobType === 'extract') {
+    const result = updateExtractJob(version.jobId, version.snapshot as unknown as ExtractJobInput)
+    return { jobType: 'extract', job: result.job, valid: result.valid, error: result.error }
+  }
+  const result = updateWritebackJob(version.jobId, version.snapshot as unknown as WritebackJobInput)
+  return { jobType: 'writeback', job: result.job, valid: result.valid, error: result.error }
 }
 
 // ─── Row mappers ─────────────────────────────────────────────────────────────
 
 function rowToExtractJob(r: Record<string, unknown>): ExtractJob {
-  const saved: ExtractJob = {
+  return {
     id: Number(r.id),
     name: r.name as string,
     sfObject: r.sf_object as string,
@@ -1052,22 +1261,7 @@ function rowToExtractJob(r: Record<string, unknown>): ExtractJob {
     comment: (r.comment as string | null) ?? null,
     createdAt: r.created_at as string,
     updatedAt: r.updated_at as string,
-    hasDraft: false,
-    draftValid: null,
-    draftError: null
-  }
-  const draftJson = r.draft_json as string | null
-  if (!draftJson) return saved
-  const draft = JSON.parse(draftJson) as ExtractJobInput
-  return {
-    ...saved,
-    ...draft,
-    id: saved.id,
-    createdAt: saved.createdAt,
-    updatedAt: saved.updatedAt,
-    hasDraft: true,
-    draftValid: r.draft_valid == null ? null : r.draft_valid === 1,
-    draftError: (r.draft_error as string | null) ?? null
+    validationError: null
   }
 }
 
@@ -1080,12 +1274,13 @@ function rowToRunHistory(r: Record<string, unknown>): RunHistoryEntry {
     status: r.status as 'running' | 'success' | 'error' | 'cancelled',
     rowsLoaded: r.rows_loaded != null ? Number(r.rows_loaded) : null,
     durationMs: r.duration_ms != null ? Number(r.duration_ms) : null,
-    errorMsg: r.error_msg as string | null
+    errorMsg: r.error_msg as string | null,
+    versionId: r.version_id != null ? Number(r.version_id) : null
   }
 }
 
 function rowToWritebackJob(r: Record<string, unknown>): WritebackJob {
-  const saved: WritebackJob = {
+  return {
     id: Number(r.id),
     name: r.name as string,
     sqlQuery: r.sql_query as string,
@@ -1101,22 +1296,7 @@ function rowToWritebackJob(r: Record<string, unknown>): WritebackJob {
     comment: (r.comment as string | null) ?? null,
     createdAt: r.created_at as string,
     updatedAt: r.updated_at as string,
-    hasDraft: false,
-    draftValid: null,
-    draftError: null
-  }
-  const draftJson = r.draft_json as string | null
-  if (!draftJson) return saved
-  const draft = JSON.parse(draftJson) as WritebackJobInput
-  return {
-    ...saved,
-    ...draft,
-    id: saved.id,
-    createdAt: saved.createdAt,
-    updatedAt: saved.updatedAt,
-    hasDraft: true,
-    draftValid: r.draft_valid == null ? null : r.draft_valid === 1,
-    draftError: (r.draft_error as string | null) ?? null
+    validationError: null
   }
 }
 
@@ -1132,7 +1312,8 @@ function rowToWritebackRun(r: Record<string, unknown>): WritebackRunEntry {
     rowsFailed: r.rows_failed != null ? Number(r.rows_failed) : null,
     durationMs: r.duration_ms != null ? Number(r.duration_ms) : null,
     errorMsg: r.error_msg as string | null,
-    useBulkApi: Boolean(r.use_bulk_api)
+    useBulkApi: Boolean(r.use_bulk_api),
+    versionId: r.version_id != null ? Number(r.version_id) : null
   }
 }
 
@@ -1143,19 +1324,8 @@ function rowToSavedQuery(r: Record<string, unknown>): SavedQuery {
     sqlText: r.sql_text as string,
     tabOrder: Number(r.tab_order),
     viewState: (r.view_state as string | null) ?? null,
+    isOpen: r.is_open == null ? true : Number(r.is_open) !== 0,
     createdAt: r.created_at as string,
-    updatedAt: r.updated_at as string
-  }
-}
-
-function rowToQueryDraft(r: Record<string, unknown>): QueryDraft {
-  return {
-    tabKey: r.tab_key as string,
-    savedId: r.saved_id != null ? Number(r.saved_id) : null,
-    name: r.name as string,
-    sqlText: r.sql_text as string,
-    tabOrder: Number(r.tab_order),
-    viewState: (r.view_state as string | null) ?? null,
     updatedAt: r.updated_at as string
   }
 }
@@ -1462,6 +1632,7 @@ function rowToScript(r: Record<string, unknown>): SavedScript {
     name: r.name as string,
     language: (r.language as string ?? 'javascript') as SavedScript['language'],
     code: r.code as string,
+    viewState: (r.view_state as string | null) ?? null,
     createdAt: r.created_at as string,
     updatedAt: r.updated_at as string
   }
@@ -1469,7 +1640,7 @@ function rowToScript(r: Record<string, unknown>): SavedScript {
 
 export function listScripts(): SavedScript[] {
   return (getDb()
-    .prepare('SELECT * FROM _sf_bridge_scripts ORDER BY updated_at DESC')
+    .prepare('SELECT * FROM _sf_bridge_scripts ORDER BY created_at DESC, id DESC')
     .all() as Record<string, unknown>[])
     .map(rowToScript)
 }
@@ -1479,15 +1650,15 @@ export function saveScript(script: SavedScriptInput & { id?: number }): SavedScr
   const now = new Date().toISOString()
   if (script.id != null) {
     d.prepare(
-      'UPDATE _sf_bridge_scripts SET name=?, language=?, code=?, updated_at=? WHERE id=?'
-    ).run(script.name, script.language, script.code, now, script.id)
+      'UPDATE _sf_bridge_scripts SET name=?, language=?, code=?, view_state=?, updated_at=? WHERE id=?'
+    ).run(script.name, script.language, script.code, script.viewState ?? null, now, script.id)
     return rowToScript(
       d.prepare('SELECT * FROM _sf_bridge_scripts WHERE id=?').get(script.id) as Record<string, unknown>
     )
   }
   const result = d.prepare(
-    'INSERT INTO _sf_bridge_scripts (name, language, code, created_at, updated_at) VALUES (?,?,?,?,?)'
-  ).run(script.name, script.language, script.code, now, now)
+    'INSERT INTO _sf_bridge_scripts (name, language, code, view_state, created_at, updated_at) VALUES (?,?,?,?,?,?)'
+  ).run(script.name, script.language, script.code, script.viewState ?? null, now, now)
   return rowToScript(
     d.prepare('SELECT * FROM _sf_bridge_scripts WHERE id=?').get(result.lastInsertRowid) as Record<string, unknown>
   )

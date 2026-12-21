@@ -46,10 +46,8 @@
         @click="selectEntry(entry)"
       >
         <span class="job-row-icons">
-          <span :class="entry.type === 'extract' ? 'type-icon-extract' : 'type-icon-wb'" class="job-row-icon">
-            {{ entry.type === 'extract' ? '⬇' : '⬆' }}
-          </span>
           <span v-if="entry.type === 'writeback'" class="type-icon-wb job-row-op-icon">{{ wbOpIcon(entry.operation) }}</span>
+          <span v-else class="type-icon-extract job-row-op-icon">E</span>
         </span>
         <span class="job-row-main">
           <span class="job-row-name-row">
@@ -70,11 +68,11 @@
           class="job-run-btn"
           :class="entry.type === 'extract' ? 'job-run-btn-extract' : 'job-run-btn-wb'"
           :disabled="isEntryRunning(entry) || isEntryQueued(entry)"
-          :title="isEntryRunning(entry) ? 'Running…' : isEntryQueued(entry) ? 'Queued…' : 'Run job'"
-          @click.stop="runEntry(entry)"
+          :title="isEntryRunning(entry) ? 'Running…' : isEntryQueued(entry) ? 'Queued…' : entry.type === 'extract' ? 'Run extraction job' : 'Run write-back job'"
+          @click.stop="requestRunEntry(entry)"
         >
           <span v-if="isEntryRunning(entry)" class="spinner" style="width:10px;height:10px;border-width:1.5px;"></span>
-          <span v-else>▶</span>
+          <span v-else>{{ entry.type === 'extract' ? '⬇' : '⬆' }}</span>
         </button>
       </div>
       </div><!-- end job-list-scroll -->
@@ -226,7 +224,7 @@
           <!-- Extract Definition tab -->
           <div v-if="exDetailTab === 'definition'" class="tab-panel definition-panel">
             <div class="form-actions">
-              <button class="btn btn-ghost btn-sm" :disabled="exThisJobIsRunning" @click="exOpenRevertDialog">Revert</button>
+              <button class="btn btn-ghost btn-sm" @click="openVersions('extract')">Versions</button>
               <button class="btn btn-secondary btn-sm" :disabled="exSaving || exThisJobIsRunning" @click="exSave(false)">
                 <span v-if="exSaving" class="spinner" style="width:12px;height:12px;border-width:2px;"></span>Save
               </button>
@@ -307,7 +305,7 @@
           <div v-else-if="exDetailTab === 'history'" class="tab-panel history-panel">
             <div v-if="!exHistory.length" class="empty-state" style="padding:32px 16px;">No runs yet</div>
             <table v-else class="data-table history-table">
-              <thead><tr><th>Started</th><th>Status</th><th style="text-align:right;">Rows</th><th style="text-align:right;">Duration</th><th style="text-align:right;">Rows/s</th><th></th></tr></thead>
+              <thead><tr><th>Started</th><th>Status</th><th style="text-align:right;">Rows</th><th style="text-align:right;">Duration</th><th style="text-align:right;">Rows/s</th><th></th><th></th></tr></thead>
               <tbody>
                 <tr v-for="h in exHistory" :key="h.id">
                   <td style="white-space:nowrap;">{{ formatDate(h.startedAt) }}</td>
@@ -316,6 +314,7 @@
                   <td style="text-align:right;font-variant-numeric:tabular-nums;white-space:nowrap;">{{ formatDuration(h.durationMs) }}</td>
                   <td style="text-align:right;font-variant-numeric:tabular-nums;">{{ h.durationMs && h.rowsLoaded ? Math.round(h.rowsLoaded / (h.durationMs / 1000)).toLocaleString() : '—' }}</td>
                   <td><span v-if="h.errorMsg" class="error-cell" @click.stop="exToggleErrorPopover(h.id, h.errorMsg!, $event)">{{ h.errorMsg.slice(0, 20) }}{{ h.errorMsg.length > 20 ? '…' : '' }}</span></td>
+                  <td><button v-if="h.versionId != null" class="btn btn-ghost btn-sm" title="See or restore the definition this run used" @click="openVersions('extract', h.versionId)">Definition</button></td>
                 </tr>
               </tbody>
             </table>
@@ -470,7 +469,7 @@
           <!-- WB Definition tab -->
           <div v-if="wbDetailTab === 'definition'" class="tab-panel editor-body">
             <div class="form-actions">
-              <button class="btn btn-ghost btn-sm" :disabled="wbThisJobIsRunning" @click="wbOpenRevertDialog">Revert</button>
+              <button class="btn btn-ghost btn-sm" @click="openVersions('writeback')">Versions</button>
               <button class="btn btn-secondary btn-sm" :disabled="wbSaving || wbThisJobIsRunning" @click="wbSave(false)">
                 <span v-if="wbSaving" class="spinner" style="width:12px;height:12px;border-width:2px;"></span>Save
               </button>
@@ -554,7 +553,7 @@
           <div v-else-if="wbDetailTab === 'history'" class="tab-panel history-section">
             <div v-if="!wbHistory.length" class="empty-state" style="padding:32px 16px;">No runs yet</div>
             <table v-else class="data-table">
-              <thead><tr><th>Started</th><th>Status</th><th>API</th><th>Sent</th><th>✓ OK</th><th>✗ Failed</th><th style="text-align:right;">Duration</th><th style="text-align:right;">Rows/s</th></tr></thead>
+              <thead><tr><th>Started</th><th>Status</th><th>API</th><th>Sent</th><th>✓ OK</th><th>✗ Failed</th><th style="text-align:right;">Duration</th><th style="text-align:right;">Rows/s</th><th></th></tr></thead>
               <tbody>
                 <tr v-for="h in wbHistory" :key="h.id">
                   <td>{{ formatDate(h.startedAt) }}</td>
@@ -565,6 +564,7 @@
                   <td style="color:var(--danger)">{{ h.rowsFailed ? h.rowsFailed.toLocaleString() : '—' }}</td>
                   <td style="text-align:right;font-variant-numeric:tabular-nums;white-space:nowrap;">{{ formatDuration(h.durationMs) }}</td>
                   <td style="text-align:right;font-variant-numeric:tabular-nums;">{{ h.durationMs && h.rowsSent ? Math.round(h.rowsSent / (h.durationMs / 1000)).toLocaleString() : '—' }}</td>
+                  <td><button v-if="h.versionId != null" class="btn btn-ghost btn-sm" title="See or restore the definition this run used" @click="openVersions('writeback', h.versionId)">Definition</button></td>
                 </tr>
               </tbody>
             </table>
@@ -688,23 +688,101 @@
     <router-link to="/connections" class="btn btn-primary btn-sm">Go to Connections</router-link>
   </div>
 
-  <!-- ── Revert-to-saved confirmation modal ─────────────────────────────── -->
+  <!-- ── Job versions modal ─────────────────────────────────────────────── -->
   <Teleport to="body">
-    <div v-if="revertDialog" class="modal-backdrop" @click.self="revertDialog = null">
-      <div class="modal-box">
+    <div v-if="versionsDialog" class="modal-backdrop" @click.self="closeVersions">
+      <div class="modal-box versions-modal">
         <div class="modal-header">
-          <span class="modal-title">Revert to saved version?</span>
-          <button class="btn btn-ghost btn-sm" @click="revertDialog = null">✕</button>
+          <span class="modal-title">Versions — {{ versionsDialog.jobName }}</span>
+          <button class="btn btn-ghost btn-sm" @click="closeVersions">✕</button>
         </div>
-        <div class="modal-body">
-          <p>
-            This discards any changes made to <strong>{{ revertDialog.name }}</strong> since it was last saved on
-            <strong>{{ formatDate(revertDialog.savedAt) }}</strong>, reloading the job definition from that saved version.
-          </p>
+        <div class="modal-body versions-body">
+          <div v-if="versionsDialog.loading" class="versions-empty">Loading…</div>
+          <div v-else-if="!versionsDialog.versions.length" class="versions-empty">
+            No versions yet. A version is recorded when the job runs or is saved with a changed definition,
+            when you click Save, and before risky actions such as Restore or changing the Salesforce object.
+          </div>
+          <div v-else class="versions-layout">
+            <div class="versions-list">
+              <button
+                v-for="v in versionsDialog.versions"
+                :key="v.id"
+                class="version-item"
+                :class="{ active: v.id === versionsDialog.selectedId }"
+                @click="selectVersion(v.id)"
+              >
+                <span class="version-date">{{ formatDate(v.createdAt) }}</span>
+                <span class="version-meta">
+                  <span class="version-tag">{{ versionReasonLabel(v.reason) }}</span>
+                  <span v-if="v.runCount" class="version-runs">ran {{ v.runCount }}×</span>
+                  <span v-if="versionIsCurrent(v)" class="version-current">current</span>
+                </span>
+              </button>
+            </div>
+            <div class="version-detail">
+              <template v-if="selectedVersion">
+                <div v-if="!selectedVersionDiff.length" class="versions-empty">
+                  This version is identical to the current definition.
+                </div>
+                <template v-else>
+                  <div class="version-detail-intro">Restoring this version would change:</div>
+                  <div v-for="row in selectedVersionDiff" :key="row.label" class="diff-row">
+                    <div class="diff-label">{{ row.label }}</div>
+                    <div v-if="row.kind === 'text'" class="diff-text">
+                      <span class="diff-old">{{ row.current }}</span>
+                      <span class="diff-arrow">→</span>
+                      <span class="diff-new">{{ row.version }}</span>
+                    </div>
+                    <div v-else-if="row.kind === 'block'" class="diff-blocks">
+                      <div><div class="diff-caption">Current</div><pre class="diff-pre diff-old">{{ row.current }}</pre></div>
+                      <div><div class="diff-caption">Version</div><pre class="diff-pre diff-new">{{ row.version }}</pre></div>
+                    </div>
+                    <div v-else class="diff-list">
+                      <div v-for="item in row.removed" :key="'r:' + item" class="diff-old">− {{ item }}</div>
+                      <div v-for="item in row.added" :key="'a:' + item" class="diff-new">+ {{ item }}</div>
+                      <div v-if="row.reordered" class="diff-caption">Same items, different order</div>
+                    </div>
+                  </div>
+                </template>
+              </template>
+            </div>
+          </div>
+          <div v-if="versionsDialog.error" class="alert alert-error">{{ versionsDialog.error }}</div>
         </div>
         <div class="modal-footer">
-          <button class="btn btn-secondary btn-sm" @click="revertDialog = null">Cancel</button>
-          <button class="btn btn-danger btn-sm" @click="confirmRevert">Revert</button>
+          <template v-if="versionsDialog.confirming">
+            <span class="versions-confirm-text">Replace the current definition? It is kept as a version, so you can undo this.</span>
+            <button class="btn btn-secondary btn-sm" :disabled="versionsDialog.restoring" @click="versionsDialog.confirming = false">Cancel</button>
+            <button class="btn btn-primary btn-sm" :disabled="versionsDialog.restoring" @click="doRestoreVersion">Restore</button>
+          </template>
+          <template v-else>
+            <span v-if="versionsJobRunning" class="versions-confirm-text">The job is running; restoring is unavailable.</span>
+            <button class="btn btn-secondary btn-sm" @click="closeVersions">Close</button>
+            <button
+              class="btn btn-primary btn-sm"
+              :disabled="!selectedVersion || !selectedVersionDiff.length || versionsJobRunning"
+              @click="versionsDialog.confirming = true"
+            >Restore this version</button>
+          </template>
+        </div>
+      </div>
+    </div>
+  </Teleport>
+
+  <!-- ── Run-job confirmation modal ─────────────────────────────────────── -->
+  <Teleport to="body">
+    <div v-if="runConfirm" class="modal-backdrop" @click.self="runConfirm = null">
+      <div class="modal-box">
+        <div class="modal-header">
+          <span class="modal-title">{{ runConfirm.type === 'extract' ? 'Run extraction job?' : 'Run write-back job?' }}</span>
+          <button class="btn btn-ghost btn-sm" @click="runConfirm = null">✕</button>
+        </div>
+        <div class="modal-body">
+          <p>Start the execution of <strong>{{ runConfirm.name }}</strong> now?</p>
+        </div>
+        <div class="modal-footer">
+          <button class="btn btn-secondary btn-sm" @click="runConfirm = null">Cancel</button>
+          <button class="btn btn-primary btn-sm" @click="confirmRunEntry">Run</button>
         </div>
       </div>
     </div>
@@ -808,10 +886,12 @@ import DataGrid from '../components/DataGrid.vue'
 import SchemaBrowser from '../components/SchemaBrowser.vue'
 import SFSchemaBrowser from '../components/SFSchemaBrowser.vue'
 import ProgressPanel from '../components/ProgressPanel.vue'
+import { diffJobDefinitions } from '../utils/jobVersionDiff'
 import type {
   ExtractJob, ExtractJobInput, WritebackJob, WritebackJobInput,
   FieldDescriptor, FieldMapping,
   RunHistoryEntry, WritebackRunEntry,
+  JobType, JobVersion, JobVersionReason,
   SortCriterion
 } from '../../../shared/types'
 
@@ -836,32 +916,141 @@ const selectedJob = ref<SelectedJob | null>(null)
 // Which type of new job is being created (null = not creating)
 const creating = ref<'extract' | 'writeback' | null>(null)
 
-// ── Draft auto-save (existing jobs only — see exFlushDraft/wbFlushDraft) ──────
-const IDLE_DRAFT_MS = 5_000
-interface RevertDialog { type: 'extract' | 'writeback'; id: number; name: string; savedAt: string }
-const revertDialog = ref<RevertDialog | null>(null)
+// ── Auto-save (existing jobs only — see exFlush/wbFlush) ──────────────────────
+const IDLE_SAVE_MS = 5_000
 
-/** Flushes the currently-selected job's draft (if any) — called whenever focus leaves it. */
-async function flushSelectedJobDraft(): Promise<void> {
+/** Auto-saves the currently-selected job's edits into its configuration — called whenever focus leaves it. */
+async function flushSelectedJob(): Promise<void> {
   const sel = selectedJob.value
   if (!sel) return
-  if (sel.type === 'extract') await exFlushDraft(sel.id)
-  else await wbFlushDraft(sel.id)
+  if (sel.type === 'extract') await exFlush(sel.id)
+  else await wbFlush(sel.id)
 }
 
-/** Discards the draft and reloads the form from the last explicitly-saved version. */
-async function confirmRevert(): Promise<void> {
-  const dlg = revertDialog.value
-  if (!dlg) return
-  revertDialog.value = null
-  if (dlg.type === 'extract') {
-    const job = await window.api.clearExtractJobDraft(dlg.id)
-    exApplyDraftResult(job)
-    if (exSelectedJobId.value === dlg.id) { exSyncEditForm(job); exSaveError.value = '' }
-  } else {
-    const job = await window.api.clearWritebackJobDraft(dlg.id)
-    wbApplyDraftResult(job)
-    if (wbSelectedJobId.value === dlg.id) { wbLoadJobIntoForm(job); wbSaveError.value = '' }
+// ── Job versions ──────────────────────────────────────────────────────────────
+// A version (snapshot of the job definition) is recorded in the main process on every
+// run, on Save and before Restore; the renderer also records one before resetting fields.
+interface VersionsDialog {
+  type: JobType
+  jobId: number
+  jobName: string
+  /** Effective definition at the time the dialog was opened; versions are compared against it. */
+  current: Record<string, unknown>
+  versions: JobVersion[]
+  selectedId: number | null
+  loading: boolean
+  confirming: boolean
+  restoring: boolean
+  error: string | null
+}
+const versionsDialog = ref<VersionsDialog | null>(null)
+
+const selectedVersion = computed(() => {
+  const dlg = versionsDialog.value
+  return dlg ? dlg.versions.find((v) => v.id === dlg.selectedId) ?? null : null
+})
+const selectedVersionDiff = computed(() => {
+  const dlg = versionsDialog.value
+  const v = selectedVersion.value
+  return dlg && v ? diffJobDefinitions(dlg.type, dlg.current, v.snapshot) : []
+})
+const versionsJobRunning = computed(() => {
+  const dlg = versionsDialog.value
+  if (!dlg) return false
+  return dlg.type === 'extract' ? exActiveRuns.value.has(dlg.jobId) : wbActiveRuns.value.has(dlg.jobId)
+})
+
+function versionReasonLabel(reason: JobVersionReason): string {
+  switch (reason) {
+    case 'run': return 'Run'
+    case 'save': return 'Save'
+    case 'quit': return 'On quit'
+    case 'before-restore': return 'Before restore'
+    case 'before-revert': return 'Before revert'
+    case 'before-change': return 'Before object change'
+  }
+}
+
+function versionIsCurrent(v: JobVersion): boolean {
+  const dlg = versionsDialog.value
+  return !!dlg && diffJobDefinitions(dlg.type, dlg.current, v.snapshot).length === 0
+}
+
+function selectVersion(id: number): void {
+  if (versionsDialog.value) {
+    versionsDialog.value.selectedId = id
+    versionsDialog.value.confirming = false
+    versionsDialog.value.error = null
+  }
+}
+
+function closeVersions(): void {
+  versionsDialog.value = null
+}
+
+/** Opens the versions dialog for the selected job, optionally pre-selecting a version (e.g. the one a run used). */
+async function openVersions(type: JobType, preselectVersionId: number | null = null): Promise<void> {
+  const sel = selectedJob.value
+  if (!sel || sel.type !== type) return
+  // Make sure the stored configuration includes the latest edits before comparing.
+  await flushSelectedJob()
+  const job = type === 'extract' ? exSelectedJobData.value : wbSelectedJobData.value
+  if (!job) return
+  versionsDialog.value = {
+    type,
+    jobId: sel.id,
+    jobName: job.name || job.sfObject || 'this job',
+    current: JSON.parse(JSON.stringify(job)) as Record<string, unknown>,
+    versions: [],
+    selectedId: null,
+    loading: true,
+    confirming: false,
+    restoring: false,
+    error: null
+  }
+  // Use the reactive proxy stored in the ref; mutating the plain object would not update the UI.
+  const dlg = versionsDialog.value
+  try {
+    const versions = await window.api.listJobVersions(type, sel.id)
+    dlg.versions = versions
+    dlg.selectedId = preselectVersionId != null && versions.some((v) => v.id === preselectVersionId)
+      ? preselectVersionId
+      : (versions[0]?.id ?? null)
+  } catch (e) {
+    dlg.error = e instanceof Error ? e.message : String(e)
+  } finally {
+    dlg.loading = false
+  }
+}
+
+async function doRestoreVersion(): Promise<void> {
+  const dlg = versionsDialog.value
+  const v = selectedVersion.value
+  if (!dlg || !v) return
+  dlg.restoring = true
+  dlg.error = null
+  try {
+    const res = await window.api.restoreJobVersion(v.id)
+    if (res.jobType === 'extract') {
+      exApplyJob(res.job)
+      if (exSelectedJobId.value === res.job.id) {
+        exSyncEditForm(res.job)
+        exSaveError.value = res.valid ? '' : (res.error ?? '')
+        exDetailTab.value = 'definition'
+      }
+    } else {
+      wbApplyJob(res.job)
+      if (wbSelectedJobId.value === res.job.id) {
+        wbLoadJobIntoForm(res.job)
+        wbSaveError.value = res.valid ? '' : (res.error ?? '')
+        wbDetailTab.value = 'definition'
+      }
+    }
+    versionsDialog.value = null
+  } catch (e) {
+    dlg.error = e instanceof Error ? e.message : String(e)
+    dlg.restoring = false
+    dlg.confirming = false
   }
 }
 
@@ -963,6 +1152,20 @@ async function selectEntry(e: ListEntry): Promise<void> {
   creating.value = null
 }
 
+const runConfirm = ref<ListEntry | null>(null)
+
+function requestRunEntry(e: ListEntry): void {
+  runConfirm.value = e
+}
+
+function confirmRunEntry(): void {
+  const e = runConfirm.value
+  runConfirm.value = null
+  if (e) {
+    runEntry(e)
+  }
+}
+
 function runEntry(e: ListEntry): void {
   if (e.type === 'extract') {
     exSelectJob(e.id).then(() => exExecuteJobById(e.id))
@@ -973,7 +1176,7 @@ function runEntry(e: ListEntry): void {
 
 function startNewExtractJob(): void {
   newJobMenuOpen.value = false
-  void flushSelectedJobDraft()
+  void flushSelectedJob()
   selectedJob.value = null
   creating.value = 'extract'
   exEditForm.value = { name: '', comment: '', mode: 'structured', sfObject: '', fields: [], customExpressions: [], whereClause: '', rowLimit: null, destTable: '', writeMode: 'replace', soqlQuery: '', additionalIndexes: [] }
@@ -983,7 +1186,7 @@ function startNewExtractJob(): void {
 
 function startNewWbJob(): void {
   newJobMenuOpen.value = false
-  void flushSelectedJobDraft()
+  void flushSelectedJob()
   selectedJob.value = null
   creating.value = 'writeback'
   wbEditForm.value = { name: '', comment: '', sqlQuery: '', sfObject: '', operation: 'insert', fieldMap: [], externalIdField: 'Id', batchSize: null, threads: null, distributionKey: null, useBulkApi: false, customHeaders: '' }
@@ -1139,15 +1342,9 @@ function exSyncEditForm(j: ExtractJob): void {
   nextTick(() => { exSuppressAutosave = false })
 }
 
-function exOpenRevertDialog(): void {
-  const j = exSelectedJobData.value
-  if (!j) return
-  revertDialog.value = { type: 'extract', id: j.id, name: j.name || j.sfObject || 'this job', savedAt: j.updatedAt }
-}
-
 async function exSelectJob(id: number): Promise<void> {
   if (selectedJob.value && (selectedJob.value.type !== 'extract' || selectedJob.value.id !== id)) {
-    await flushSelectedJobDraft()
+    await flushSelectedJob()
   }
   if (wbSelectedJobId.value != null) {
     wbCaptureExecState(wbSelectedJobId.value, true)
@@ -1163,6 +1360,15 @@ async function exSelectJob(id: number): Promise<void> {
 
 async function exOnObjectChange(name: string, resetFields = true): Promise<void> {
   if (!name) return
+  const editingId = exEditForm.value.id
+  if (resetFields && editingId != null && !exSuppressAutosave) {
+    // Changing the object resets fields, expressions and destination: keep the old definition.
+    // The form already holds the new object name, so substitute the previously stored one.
+    void window.api.recordJobVersion('extract', editingId, 'before-change', {
+      ...exBuildJobPayload(),
+      sfObject: exSelectedJobData.value?.sfObject ?? ''
+    }).catch(() => { /* versioning is best-effort */ })
+  }
   exLoadingFields.value = true
   try {
     exFields.value = (await window.api.describeObject(name)).fields
@@ -1176,8 +1382,8 @@ async function exOnObjectChange(name: string, resetFields = true): Promise<void>
   }
 }
 
-/** Builds the save/draft payload from the current form state. Name-trimming aside, this
- * never mutates the form — silent draft autosaves must not surprise the user by rewriting
+/** Builds the save payload from the current form state. Name-trimming aside, this
+ * never mutates the form — silent autosaves must not surprise the user by rewriting
  * what they typed (e.g. defaulting a blank name), unlike an explicit Save. */
 function exBuildJobPayload(): ExtractJobInput {
   const isSoql = exEditForm.value.mode === 'soql'
@@ -1198,39 +1404,39 @@ function exBuildJobPayload(): ExtractJobInput {
   }
 }
 
-/** Patches the in-memory job list with a fresh effective (draft-merged) job, e.g. after a draft save/clear. */
-function exApplyDraftResult(job: ExtractJob): void {
+/** Patches the in-memory job list with a freshly auto-saved job. */
+function exApplyJob(job: ExtractJob): void {
   const idx = exJobs.value.findIndex((j) => j.id === job.id)
   if (idx !== -1) exJobs.value[idx] = job
   else exJobs.value = [...exJobs.value, job]
 }
 
 /**
- * Silently autosaves the current form into job `id`'s draft and validates it, without
+ * Silently autosaves the current form into job `id`'s configuration (even if invalid) and reports its validity, without
  * surfacing errors. Returns null if there's nothing to flush (job isn't loaded in the
  * form, doesn't exist yet, or is currently running).
  */
-async function exFlushDraft(id: number): Promise<{ valid: boolean; error: string | null } | null> {
+async function exFlush(id: number): Promise<{ valid: boolean; error: string | null } | null> {
   if (exEditForm.value.id !== id || exActiveRuns.value.has(id)) return null
-  const result = await window.api.saveExtractJobDraft(id, exBuildJobPayload())
-  exApplyDraftResult(result.job)
+  const result = await window.api.updateExtractJob(id, exBuildJobPayload())
+  exApplyJob(result.job)
   return { valid: result.valid, error: result.error }
 }
 
-let exIdleDraftTimer: ReturnType<typeof setTimeout> | null = null
-function exScheduleIdleDraft(): void {
-  if (exIdleDraftTimer !== null) { clearTimeout(exIdleDraftTimer); exIdleDraftTimer = null }
+let exIdleTimer: ReturnType<typeof setTimeout> | null = null
+function exScheduleIdleSave(): void {
+  if (exIdleTimer !== null) { clearTimeout(exIdleTimer); exIdleTimer = null }
   const id = exEditForm.value.id
   if (id == null || exActiveRuns.value.has(id)) return
-  exIdleDraftTimer = setTimeout(() => { exIdleDraftTimer = null; void exFlushDraft(id) }, IDLE_DRAFT_MS)
+  exIdleTimer = setTimeout(() => { exIdleTimer = null; void exFlush(id) }, IDLE_SAVE_MS)
 }
 watch(exEditForm, () => {
   if (exSuppressAutosave) return
-  exScheduleIdleDraft()
+  exScheduleIdleSave()
 }, { deep: true })
 // Leaving the Definition tab for another tab on the same job is also a "switch away".
 watch(exDetailTab, (newTab, oldTab) => {
-  if (oldTab === 'definition' && newTab !== 'definition') void flushSelectedJobDraft()
+  if (oldTab === 'definition' && newTab !== 'definition') void flushSelectedJob()
 })
 
 async function exSave(andExecute: boolean): Promise<void> {
@@ -1254,7 +1460,7 @@ async function exSave(andExecute: boolean): Promise<void> {
     const saved = exJobs.value.find((j) => j.id === job.id)
     if (saved) exSyncEditForm(saved)
     // The job was just explicitly saved (and thus already validated) — run it
-    // directly rather than immediately re-flushing an unchanged draft on top of it.
+    // directly rather than immediately re-flushing the same configuration.
     if (andExecute) await exQueueOrStart(job.id)
   } catch (e) {
     exSaveError.value = e instanceof Error ? e.message : String(e)
@@ -1288,13 +1494,13 @@ async function exExecuteJobById(id: number): Promise<void> {
   if (exActiveRuns.value.has(id) || exJobQueue.value.includes(id)) return
   exExecuting.value = true
   try {
-    // Flush current edits into the draft first (so Execute always runs what's on
+    // Auto-save current edits first (so Execute always runs what's on
     // screen), then re-validate — silently during the flush, but surfaced here.
-    const flush = await exFlushDraft(id)
+    const flush = await exFlush(id)
     const job = exJobs.value.find((j) => j.id === id)
-    const valid = flush ? flush.valid : !(job?.hasDraft && job.draftValid === false)
+    const valid = flush ? flush.valid : !job?.validationError
     if (!valid) {
-      exSaveError.value = (flush ? flush.error : job?.draftError) ?? 'This job has invalid settings.'
+      exSaveError.value = (flush ? flush.error : job?.validationError) ?? 'This job has invalid settings.'
       if (exSelectedJobId.value === id) exDetailTab.value = 'definition'
       return
     }
@@ -1304,7 +1510,7 @@ async function exExecuteJobById(id: number): Promise<void> {
   await exQueueOrStart(id)
 }
 
-/** Queues or starts a run for a job already known to be valid (skips the draft flush/validate step). */
+/** Queues or starts a run for a job already known to be valid (skips the flush/validate step). */
 async function exQueueOrStart(id: number): Promise<void> {
   if (exActiveRuns.value.has(id) || exJobQueue.value.includes(id)) return
   if (exActiveRuns.value.size >= MAX_PARALLEL) {
@@ -1375,7 +1581,7 @@ function exApplyPendingSoql(): void {
   const soql = (window.history.state as Record<string, unknown>)?.pendingSoql
   if (typeof soql === 'string' && soql.trim()) {
     window.history.replaceState({ ...window.history.state, pendingSoql: undefined }, '')
-    void flushSelectedJobDraft()
+    void flushSelectedJob()
     selectedJob.value = null
     creating.value = 'extract'
     exFields.value = []
@@ -1799,15 +2005,9 @@ function wbLoadJobIntoForm(j: WritebackJob): void {
   nextTick(() => { wbSuppressAutosave = false })
 }
 
-function wbOpenRevertDialog(): void {
-  const j = wbSelectedJobData.value
-  if (!j) return
-  revertDialog.value = { type: 'writeback', id: j.id, name: j.name || j.sfObject || 'this job', savedAt: j.updatedAt }
-}
-
 async function wbSelectJob(id: number): Promise<void> {
   if (selectedJob.value && (selectedJob.value.type !== 'writeback' || selectedJob.value.id !== id)) {
-    await flushSelectedJobDraft()
+    await flushSelectedJob()
   }
   if (wbSelectedJobId.value != null && wbSelectedJobId.value !== id) {
     wbCaptureExecState(wbSelectedJobId.value, true)
@@ -1856,8 +2056,8 @@ function wbInitFieldMap(): void {
   }
 }
 
-/** Builds the save/draft payload from the current form state. Name-trimming aside, this
- * never mutates the form — silent draft autosaves must not surprise the user by rewriting
+/** Builds the save payload from the current form state. Name-trimming aside, this
+ * never mutates the form — silent autosaves must not surprise the user by rewriting
  * what they typed (e.g. defaulting a blank name), unlike an explicit Save. */
 function wbBuildJobPayload(): WritebackJobInput {
   return {
@@ -1874,39 +2074,39 @@ function wbBuildJobPayload(): WritebackJobInput {
   }
 }
 
-/** Patches the in-memory job list with a fresh effective (draft-merged) job, e.g. after a draft save/clear. */
-function wbApplyDraftResult(job: WritebackJob): void {
+/** Patches the in-memory job list with a freshly auto-saved job. */
+function wbApplyJob(job: WritebackJob): void {
   const idx = wbJobs.value.findIndex((j) => j.id === job.id)
   if (idx !== -1) wbJobs.value[idx] = job
   else wbJobs.value = [...wbJobs.value, job]
 }
 
 /**
- * Silently autosaves the current form into job `id`'s draft and validates it, without
+ * Silently autosaves the current form into job `id`'s configuration (even if invalid) and reports its validity, without
  * surfacing errors. Returns null if there's nothing to flush (job isn't loaded in the
  * form, doesn't exist yet, or is currently running).
  */
-async function wbFlushDraft(id: number): Promise<{ valid: boolean; error: string | null } | null> {
+async function wbFlush(id: number): Promise<{ valid: boolean; error: string | null } | null> {
   if (wbEditForm.value.id !== id || wbActiveRuns.value.has(id)) return null
-  const result = await window.api.saveWritebackJobDraft(id, wbBuildJobPayload())
-  wbApplyDraftResult(result.job)
+  const result = await window.api.updateWritebackJob(id, wbBuildJobPayload())
+  wbApplyJob(result.job)
   return { valid: result.valid, error: result.error }
 }
 
-let wbIdleDraftTimer: ReturnType<typeof setTimeout> | null = null
-function wbScheduleIdleDraft(): void {
-  if (wbIdleDraftTimer !== null) { clearTimeout(wbIdleDraftTimer); wbIdleDraftTimer = null }
+let wbIdleTimer: ReturnType<typeof setTimeout> | null = null
+function wbScheduleIdleSave(): void {
+  if (wbIdleTimer !== null) { clearTimeout(wbIdleTimer); wbIdleTimer = null }
   const id = wbEditForm.value.id
   if (id == null || wbActiveRuns.value.has(id)) return
-  wbIdleDraftTimer = setTimeout(() => { wbIdleDraftTimer = null; void wbFlushDraft(id) }, IDLE_DRAFT_MS)
+  wbIdleTimer = setTimeout(() => { wbIdleTimer = null; void wbFlush(id) }, IDLE_SAVE_MS)
 }
 watch(wbEditForm, () => {
   if (wbSuppressAutosave) return
-  wbScheduleIdleDraft()
+  wbScheduleIdleSave()
 }, { deep: true })
 // Leaving the Definition tab for another tab on the same job is also a "switch away".
 watch(wbDetailTab, (newTab, oldTab) => {
-  if (oldTab === 'definition' && newTab !== 'definition') void flushSelectedJobDraft()
+  if (oldTab === 'definition' && newTab !== 'definition') void flushSelectedJob()
 })
 
 async function wbSave(andExecute: boolean): Promise<void> {
@@ -1923,7 +2123,7 @@ async function wbSave(andExecute: boolean): Promise<void> {
     selectedJob.value = { id: job.id, type: 'writeback' }
     wbLoadJobIntoForm(job)
     // The job was just explicitly saved (and thus already validated) — run it
-    // directly rather than immediately re-flushing an unchanged draft on top of it.
+    // directly rather than immediately re-flushing the same configuration.
     if (andExecute) await wbQueueOrStart(job.id)
   } catch (e) {
     wbSaveError.value = e instanceof Error ? e.message : String(e)
@@ -1941,13 +2141,13 @@ async function wbExecuteJobById(id: number): Promise<void> {
   if (wbActiveRuns.value.has(id) || wbJobQueue.value.includes(id)) return
   wbExecuting.value = true
   try {
-    // Flush current edits into the draft first (so Execute always runs what's on
+    // Auto-save current edits first (so Execute always runs what's on
     // screen), then re-validate — silently during the flush, but surfaced here.
-    const flush = await wbFlushDraft(id)
+    const flush = await wbFlush(id)
     const job = wbJobs.value.find((j) => j.id === id)
-    const valid = flush ? flush.valid : !(job?.hasDraft && job.draftValid === false)
+    const valid = flush ? flush.valid : !job?.validationError
     if (!valid) {
-      wbSaveError.value = (flush ? flush.error : job?.draftError) ?? 'This job has invalid settings.'
+      wbSaveError.value = (flush ? flush.error : job?.validationError) ?? 'This job has invalid settings.'
       if (wbSelectedJobId.value === id) wbDetailTab.value = 'definition'
       return
     }
@@ -1957,7 +2157,7 @@ async function wbExecuteJobById(id: number): Promise<void> {
   await wbQueueOrStart(id)
 }
 
-/** Queues or starts a run for a job already known to be valid (skips the draft flush/validate step). */
+/** Queues or starts a run for a job already known to be valid (skips the flush/validate step). */
 async function wbQueueOrStart(id: number): Promise<void> {
   if (wbActiveRuns.value.has(id) || wbJobQueue.value.includes(id)) return
   if (wbActiveRuns.value.size >= MAX_PARALLEL) {
@@ -2239,7 +2439,7 @@ function wbApplyPendingSql(): void {
   const sql = (window.history.state as Record<string, unknown>)?.pendingSql
   if (typeof sql === 'string' && sql.trim()) {
     window.history.replaceState({ ...window.history.state, pendingSql: undefined }, '')
-    void flushSelectedJobDraft()
+    void flushSelectedJob()
     selectedJob.value = null; creating.value = 'writeback'
     wbPreviewResult.value = null; wbPreviewError.value = ''; wbSaveError.value = ''
     wbSfFields.value = []
@@ -2357,7 +2557,7 @@ onMounted(async () => {
   })
   document.addEventListener('click', onDocClick)
   document.addEventListener('keydown', onDocKeydown)
-  unregisterQuitHandler = registerQuitHandler(() => flushSelectedJobDraft())
+  unregisterQuitHandler = registerQuitHandler(() => flushSelectedJob())
 })
 
 onActivated(async () => {
@@ -2369,7 +2569,7 @@ onActivated(async () => {
 // Fires when navigating away to another route (e.g. Query, Explorer) — the whole
 // router-view is kept alive, so this is our hook for "switched away from Jobs".
 onDeactivated(() => {
-  void flushSelectedJobDraft()
+  void flushSelectedJob()
 })
 
 onUnmounted(() => {
@@ -2400,7 +2600,7 @@ watch(() => conn.dbPath, async (newPath, oldPath) => {
   }
   if (oldPath && conn.sfConnected) {
     // Switching from one DB to another while SF is connected
-    await flushSelectedJobDraft()
+    await flushSelectedJob()
     selectedJob.value = null
     creating.value = null
     await Promise.all([exLoadJobs(), wbLoadJobs()])
@@ -2462,8 +2662,7 @@ function onDocKeydown(e: KeyboardEvent): void {
 .job-row-wb.running { background: color-mix(in srgb, #166534 5%, transparent); }
 .job-row-extract.running.selected { background: color-mix(in srgb, #0176d3 15%, transparent); }
 .job-row-wb.running.selected { background: color-mix(in srgb, #166534 15%, transparent); }
-.job-row-icons { display: flex; align-items: center; flex-shrink: 0; width: 28px; }
-.job-row-icon { font-size: 12px; flex-shrink: 0; width: 12px; text-align: center; box-sizing: border-box; }
+.job-row-icons { display: flex; align-items: center; flex-shrink: 0; width: 16px; }
 .job-row-op-icon { font-family: Georgia, 'Times New Roman', Times, serif; font-size: 13px; font-weight: 700; line-height: 1; flex-shrink: 0; width: 16px; text-align: left; box-sizing: border-box; letter-spacing: -1px; }
 .job-row-main { display: flex; flex-direction: column; flex: 1; min-width: 0; }
 .job-row-name-row { display: flex; align-items: center; gap: 3px; min-width: 0; }
@@ -2629,6 +2828,34 @@ function onDocKeydown(e: KeyboardEvent): void {
 
 /* ── Update IDs modal ──────────────────────────────────────────────────────── */
 .modal-backdrop { position: fixed; inset: 0; background: rgba(0,0,0,0.45); z-index: 200; display: flex; align-items: center; justify-content: center; }
+.modal-box.versions-modal { width: min(980px, 92vw); height: min(640px, 86vh); }
+.versions-body { min-height: 0; }
+.versions-empty { color: var(--text-muted); font-size: 13px; padding: 24px 8px; text-align: center; }
+.versions-layout { display: flex; gap: 12px; flex: 1; min-height: 0; }
+.versions-list { width: 250px; flex-shrink: 0; overflow-y: auto; border: 1px solid var(--border); border-radius: var(--radius-sm); display: flex; flex-direction: column; }
+.version-item { display: flex; flex-direction: column; align-items: flex-start; gap: 3px; padding: 8px 10px; background: none; border: none; border-bottom: 1px solid var(--border); cursor: pointer; text-align: left; color: var(--text); }
+.version-item:last-child { border-bottom: none; }
+.version-item:hover { background: var(--surface2); }
+.version-item.active { background: color-mix(in srgb, var(--primary) 14%, transparent); }
+.version-date { font-size: 12px; font-weight: 600; }
+.version-meta { display: flex; flex-wrap: wrap; gap: 6px; font-size: 11px; color: var(--text-muted); }
+.version-tag { padding: 0 5px; border: 1px solid var(--border); border-radius: 8px; }
+.version-current { color: var(--primary); font-weight: 600; }
+.version-detail { flex: 1; min-width: 0; overflow-y: auto; display: flex; flex-direction: column; gap: 10px; }
+.version-detail-intro { font-size: 12px; color: var(--text-muted); }
+.diff-row { border: 1px solid var(--border); border-radius: var(--radius-sm); padding: 8px 10px; display: flex; flex-direction: column; gap: 6px; }
+.diff-label { font-size: 11px; font-weight: 600; text-transform: uppercase; letter-spacing: 0.04em; color: var(--text-muted); }
+.diff-text { font-size: 13px; display: flex; flex-wrap: wrap; align-items: baseline; gap: 6px; word-break: break-word; }
+.diff-arrow { color: var(--text-muted); }
+.diff-blocks { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }
+.diff-caption { font-size: 11px; color: var(--text-muted); margin-bottom: 2px; }
+.diff-pre { margin: 0; padding: 6px 8px; font-size: 12px; font-family: var(--font-mono, monospace); white-space: pre-wrap; word-break: break-word; border-radius: var(--radius-sm); max-height: 180px; overflow: auto; }
+.diff-list { font-size: 12px; font-family: var(--font-mono, monospace); display: flex; flex-direction: column; gap: 2px; word-break: break-word; }
+.diff-old { color: #a80e00; }
+.diff-new { color: #1b7a34; }
+pre.diff-old { background: color-mix(in srgb, #a80e00 8%, transparent); }
+pre.diff-new { background: color-mix(in srgb, #1b7a34 8%, transparent); }
+.versions-confirm-text { margin-right: auto; font-size: 12px; color: var(--text-muted); }
 .modal-box { background: var(--surface); border: 1px solid var(--border); border-radius: var(--radius); box-shadow: 0 8px 32px rgba(0,0,0,0.25); display: flex; flex-direction: column; max-height: 90vh; overflow: hidden; width: 440px; }
 .update-ids-modal { width: 520px; }
 .modal-header { display: flex; align-items: center; justify-content: space-between; padding: 14px 16px; border-bottom: 1px solid var(--border); flex-shrink: 0; }

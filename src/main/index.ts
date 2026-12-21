@@ -312,6 +312,7 @@ app.whenReady().then(() => {
       clearTimeout(draftQuitFallback)
       draftQuitFallback = null
     }
+    db.recordQuitVersions()
     dbWorker.closeDb()
     void dbWorker.terminate()
     db.closeDatabase()

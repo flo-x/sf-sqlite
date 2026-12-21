@@ -1,13 +1,12 @@
 import { defineStore } from 'pinia'
 import { ref } from 'vue'
-import type { SavedQuery, QueryDraft, PagedQueryResult, SortCriterion } from '../../../shared/types'
+import type { SavedQuery, PagedQueryResult, SortCriterion } from '../../../shared/types'
 
 export interface QueryTab {
   key: string
   savedId: number | null
   name: string
   sqlText: string
-  savedSqlText: string
   result: PagedQueryResult | null
   executing: boolean
   viewState: string | null
@@ -19,15 +18,30 @@ export const useQueryStore = defineStore('query', () => {
   const activeTabKey = ref<string | null>(null)
   const expandedTables = ref<Set<string>>(new Set())
   const initialized = ref(false)
+  // Names of every stored query (open or closed); used to pick unique default names.
+  const storedNames = ref<string[]>([])
+
+  /** Smallest "Untitled Query N" not used by an open tab or any stored query. */
+  function nextUntitledName(): string {
+    const used = new Set<string>([...storedNames.value, ...tabs.value.map((t) => t.name)])
+    let n = 1
+    while (used.has(`Untitled Query ${n}`)) {
+      n++
+    }
+    return `Untitled Query ${n}`
+  }
+
+  function setStoredNames(names: string[]): void {
+    storedNames.value = names
+  }
 
   function newTab(name?: string, sql?: string): QueryTab {
     const key = `tab-${Date.now()}-${Math.random()}`
     const tab: QueryTab = {
       key,
       savedId: null,
-      name: name ?? `Untitled Query ${tabs.value.length + 1}`,
+      name: name ?? nextUntitledName(),
       sqlText: sql ?? '',
-      savedSqlText: sql ?? '',
       result: null,
       executing: false,
       viewState: null,
@@ -39,54 +53,29 @@ export const useQueryStore = defineStore('query', () => {
   }
 
   /**
-   * Restore tabs from auto-saved drafts on startup.
-   * `savedQueries` is provided so we can look up the last-manually-saved sql text
-   * for each tab that has a savedId (used to drive the dirty/unsaved indicator).
+   * Restore tabs on startup (or when a database is opened). Only queries that
+   * were open as tabs are restored; closed queries stay available in the
+   * "Saved Queries" list.
    */
-  function loadFromDrafts(drafts: QueryDraft[], savedQueries: SavedQuery[]): void {
-    const savedMap = new Map(savedQueries.map((q) => [q.id, q]))
-    const draftTabs = drafts.map((d) => {
-      const saved = d.savedId != null ? savedMap.get(d.savedId) : undefined
-      return {
-        key: d.tabKey,
-        savedId: d.savedId,
-        name: d.name,
-        sqlText: d.sqlText,
-        // savedSqlText is the last *manually* saved text; lets the dirty indicator work.
-        // For unsaved tabs it stays '' so any content appears dirty.
-        savedSqlText: saved?.sqlText ?? '',
+  function loadQueries(queries: SavedQuery[]): void {
+    storedNames.value = queries.map((q) => q.name)
+    const openTabs = queries
+      .filter((q) => q.isOpen)
+      .sort((a, b) => a.tabOrder - b.tabOrder || a.id - b.id)
+      .map((q) => ({
+        key: `saved-${q.id}`,
+        savedId: q.id,
+        name: q.name,
+        sqlText: q.sqlText,
         result: null,
         executing: false,
-        viewState: d.viewState,
+        viewState: q.viewState,
         sortCriteria: [] as SortCriterion[]
-      }
-    })
-    const pendingTabs = tabs.value.filter((t) => t.savedId === null)
-    tabs.value = [...draftTabs, ...pendingTabs]
-    if (tabs.value.length === 0) {
-      newTab()
-    } else if (!activeTabKey.value || !tabs.value.some((t) => t.key === activeTabKey.value)) {
-      activeTabKey.value = tabs.value[0]?.key ?? null
-    }
-    initialized.value = true
-  }
-
-  function loadFromSaved(queries: SavedQuery[]): void {
-    const savedTabs = queries.map((q) => ({
-      key: `saved-${q.id}`,
-      savedId: q.id,
-      name: q.name,
-      sqlText: q.sqlText,
-      savedSqlText: q.sqlText,
-      result: null,
-      executing: false,
-      viewState: q.viewState,
-      sortCriteria: [] as SortCriterion[]
-    }))
-    // Preserve any unsaved tabs that were added before initialization
+      }))
+    // Preserve any tabs that were added before initialization
     // (e.g. from "Open in Query Editor" in DB Explorer before visiting this view).
     const pendingTabs = tabs.value.filter((t) => t.savedId === null)
-    tabs.value = [...savedTabs, ...pendingTabs]
+    tabs.value = [...openTabs, ...pendingTabs]
     if (tabs.value.length === 0) {
       newTab()
     } else if (!activeTabKey.value || !tabs.value.some((t) => t.key === activeTabKey.value)) {
@@ -108,13 +97,10 @@ export const useQueryStore = defineStore('query', () => {
     if (tab) tab.sqlText = sql
   }
 
-  function markSaved(key: string, savedId: number, name: string, sqlText: string): void {
+  function setSavedId(key: string, savedId: number): void {
     const tab = tabs.value.find((t) => t.key === key)
     if (tab) {
       tab.savedId = savedId
-      tab.name = name
-      tab.savedSqlText = sqlText
-      tab.sqlText = sqlText
     }
   }
 
@@ -164,13 +150,13 @@ export const useQueryStore = defineStore('query', () => {
     activeTabKey,
     expandedTables,
     initialized,
+    setStoredNames,
     newTab,
-    loadFromDrafts,
-    loadFromSaved,
+    loadQueries,
     getActiveTab,
     setActiveTab,
     updateSql,
-    markSaved,
+    setSavedId,
     setResult,
     updateResultPage,
     updateSortCriteria,

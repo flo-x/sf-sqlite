@@ -38,7 +38,7 @@
           v-model="activeScript.name"
           class="script-name-input"
           placeholder="Script name"
-          @blur="markDirty"
+          @blur="onNameBlur"
         />
         <span class="lang-badge">JavaScript</span>
         <div class="toolbar-sep" :class="{ 'toolbar-sep--active': progressValue !== null }">
@@ -60,12 +60,6 @@
           class="btn btn-danger btn-sm"
           @click="cancelScript"
         >■ Cancel</button>
-        <button
-          class="btn btn-secondary btn-sm"
-          :disabled="!activeScript.code.trim() && !activeScript.name.trim()"
-          @click="saveScript"
-        >💾 Save</button>
-        <span v-if="activeScript.dirty" class="dirty-dot" title="Unsaved changes">•</span>
         <button
           class="btn btn-secondary btn-sm ai-toggle-btn"
           :class="{ active: aiDrawerOpen }"
@@ -354,7 +348,7 @@ import { useConnectionStore } from '../stores/connection'
 import { useJobStore } from '../stores/job'
 import AiChatPanel from '../components/AiChatPanel.vue'
 import { buildEditorContentResponse, type EditorSelectionSnapshot } from '../utils/editorAiContext'
-import type { SavedScript, ScriptLog, ScriptComplete, ScriptDraft } from '../../../shared/types'
+import type { SavedScript, ScriptLog, ScriptComplete } from '../../../shared/types'
 
 const conn = useConnectionStore()
 const jobStore = useJobStore()
@@ -415,138 +409,211 @@ async function loadScripts(): Promise<void> {
   scripts.value = await window.api.listScripts()
 }
 
-// ── Per-script edit buffer ────────────────────────────────────────────────────
-// Keyed by savedId (null = the "new script" slot). Stores unsaved edits so
-// switching between scripts (or navigating away and back) never loses in-progress work.
-interface EditBuffer { name: string; code: string }
-const editBuffer = new Map<number | null, EditBuffer>()
-
-function flushToBuffer(): void {
-  editBuffer.set(activeScript.savedId, { name: activeScript.name, code: activeScript.code })
-  if (editor) {
-    const vs = editor.saveViewState()
-    if (vs) {
-      scriptViewStates.set(activeScript.savedId, vs)
-    }
-  }
-}
-
 // ── Active script state ───────────────────────────────────────────────────────
+// There is a single copy of every script. It is saved automatically (idle timer,
+// window blur, run, switch, quit) into _sf_bridge_scripts. A brand-new script gets a
+// database row the first time it has any content.
+const DEFAULT_SCRIPT_NAME = 'Untitled Script'
+
 interface ActiveScript {
+  /** Stable in-memory identity: `s-<id>` once persisted, `new-<uuid>` before. */
+  key: string
   savedId: number | null
   name: string
   language: 'javascript'
   code: string
-  dirty: boolean
+}
+
+function newKey(): string {
+  return `new-${crypto.randomUUID()}`
 }
 
 const activeScript = reactive<ActiveScript>({
+  key: newKey(),
   savedId: null,
-  name: 'Untitled Script',
+  name: DEFAULT_SCRIPT_NAME,
   language: 'javascript',
-  code: '',
-  dirty: false
+  code: ''
 })
+
+/** Sets the active script's fields (no editor update). `null` = fresh blank script. */
+function setActive(s: SavedScript | null): void {
+  if (s) {
+    activeScript.key = `s-${s.id}`
+    activeScript.savedId = s.id
+    activeScript.name = s.name
+    activeScript.language = s.language
+    activeScript.code = s.code
+    idByKey.set(activeScript.key, s.id)
+    if (!scriptViewStates.has(activeScript.key) && s.viewState) {
+      try {
+        scriptViewStates.set(activeScript.key, JSON.parse(s.viewState) as monaco.editor.ICodeEditorViewState)
+      } catch { /* ignore malformed state */ }
+    }
+  } else {
+    activeScript.key = newKey()
+    activeScript.savedId = null
+    activeScript.name = DEFAULT_SCRIPT_NAME
+    activeScript.language = 'javascript'
+    activeScript.code = ''
+  }
+}
 
 function applyToEditor(code: string): void {
   if (editor) {
     editor.setValue(code)
-    const vs = scriptViewStates.get(activeScript.savedId) ?? null
+    const vs = scriptViewStates.get(activeScript.key) ?? null
     editor.restoreViewState(vs)
     editor.focus()
   }
 }
 
+function captureViewState(): void {
+  if (editor) {
+    const vs = editor.saveViewState()
+    if (vs) {
+      scriptViewStates.set(activeScript.key, vs)
+    }
+  }
+}
+
 function newScript(): void {
-  flushToBuffer()
-  // Restore the "new" slot if it has buffered edits
-  const buf = editBuffer.get(null)
-  activeScript.savedId = null
-  activeScript.name = buf?.name ?? 'Untitled Script'
-  activeScript.language = 'javascript'
-  activeScript.code = buf?.code ?? ''
-  activeScript.dirty = buf != null
+  void persistActive()
+  setActive(null)
   showHelp.value = false
-  applyToEditor(activeScript.code)
+  applyToEditor('')
 }
 
-function loadScript(s: SavedScript): void {
-  flushToBuffer()
-  // Restore buffered edits for this script if they exist
-  const buf = editBuffer.get(s.id)
-  activeScript.savedId = s.id
-  activeScript.name = buf?.name ?? s.name
-  activeScript.language = s.language
-  activeScript.code = buf?.code ?? s.code
-  activeScript.dirty = buf != null
+async function loadScript(s: SavedScript): Promise<void> {
+  if (activeScript.savedId === s.id) {
+    showHelp.value = false
+    return
+  }
+  // Wait for the current script to be saved so the list below is up to date.
+  await persistActive()
+  const fresh = scripts.value.find((x) => x.id === s.id) ?? s
+  setActive(fresh)
   showHelp.value = false
   applyToEditor(activeScript.code)
-}
-
-async function saveScript(): Promise<void> {
-  const saved = await window.api.saveScript({
-    id: activeScript.savedId ?? undefined,
-    name: activeScript.name || 'Untitled Script',
-    language: activeScript.language,
-    code: activeScript.code
-  })
-  const oldKey = draftKey(activeScript.savedId)
-  editBuffer.delete(activeScript.savedId)
-  editBuffer.delete(saved.id)
-  activeScript.savedId = saved.id
-  activeScript.dirty = false
-  void window.api.deleteScriptDraft(oldKey)
-  await loadScripts()
 }
 
 async function deleteScript(id: number): Promise<void> {
-  editBuffer.delete(id)
-  scriptViewStates.delete(id)
-  void window.api.deleteScriptDraft(draftKey(id))
-  await window.api.deleteScript(id)
+  await persistChain
+  for (const [k, v] of [...idByKey]) {
+    if (v === id) {
+      idByKey.delete(k)
+      scriptViewStates.delete(k)
+      lastSavedSig.delete(k)
+    }
+  }
   if (activeScript.savedId === id) {
-    newScript()
+    setActive(null)
+    showHelp.value = false
+    applyToEditor('')
+  }
+  await window.api.deleteScript(id)
+  await loadScripts()
+}
+
+function onNameBlur(): void {
+  void persistActive()
+}
+
+/** Picks the most recently edited script as the active one (or a blank script). */
+function restoreActiveScript(): void {
+  idByKey.clear()
+  lastSavedSig.clear()
+  scriptViewStates.clear()
+  let latest: SavedScript | null = null
+  for (const s of scripts.value) {
+    if (!latest || s.updatedAt > latest.updatedAt) {
+      latest = s
+    }
+  }
+  setActive(latest)
+}
+
+// ── Auto-save ─────────────────────────────────────────────────────────────────
+const IDLE_SAVE_MS = 15_000
+let idleSaveTimer: ReturnType<typeof setTimeout> | null = null
+let unregisterQuitHandler: (() => void) | null = null
+
+interface ScriptSnapshot {
+  key: string
+  savedId: number | null
+  name: string
+  language: 'javascript'
+  code: string
+  viewState: string | null
+}
+
+// in-memory key -> database id (a script keeps its id after its key changes)
+const idByKey = new Map<string, number>()
+const lastSavedSig = new Map<string, string>()
+// Saves run sequentially so a new script can never be inserted twice.
+let persistChain: Promise<void> = Promise.resolve()
+
+async function doPersist(snap: ScriptSnapshot): Promise<void> {
+  const id = idByKey.get(snap.key) ?? snap.savedId
+  const isBlank = snap.code.trim() === '' && (snap.name.trim() === '' || snap.name.trim() === DEFAULT_SCRIPT_NAME)
+  if (id == null && isBlank) {
+    return
+  }
+  const name = snap.name.trim() || DEFAULT_SCRIPT_NAME
+  const sig = JSON.stringify([id, name, snap.code, snap.viewState])
+  if (lastSavedSig.get(snap.key) === sig) {
+    return
+  }
+  const saved = await window.api.saveScript({
+    id: id ?? undefined,
+    name,
+    language: snap.language,
+    code: snap.code,
+    viewState: snap.viewState
+  })
+  idByKey.set(snap.key, saved.id)
+  idByKey.set(`s-${saved.id}`, saved.id)
+  lastSavedSig.set(snap.key, JSON.stringify([saved.id, name, snap.code, snap.viewState]))
+  if (activeScript.key === snap.key) {
+    activeScript.savedId = saved.id
+    if (snap.key.startsWith('new-')) {
+      const newKeyValue = `s-${saved.id}`
+      const vs = scriptViewStates.get(snap.key)
+      if (vs) {
+        scriptViewStates.set(newKeyValue, vs)
+        scriptViewStates.delete(snap.key)
+      }
+      activeScript.key = newKeyValue
+    }
   }
   await loadScripts()
 }
 
-function markDirty(): void {
-  activeScript.dirty = true
-  flushToBuffer()
-  scheduleIdleDraft()
-}
-
-// ── Draft autosave ────────────────────────────────────────────────────────────
-const IDLE_DRAFT_MS = 60_000
-let idleDraftTimer: ReturnType<typeof setTimeout> | null = null
-let unregisterQuitHandler: (() => void) | null = null
-
-function draftKey(savedId: number | null): string {
-  return savedId === null ? 'new' : String(savedId)
-}
-
-async function saveDraftAll(): Promise<void> {
-  flushToBuffer()
-  for (const [key, buf] of editBuffer) {
-    const vsRaw = scriptViewStates.get(key)
-    await window.api.upsertScriptDraft({
-      draftKey: draftKey(key),
-      savedId: key,
-      name: buf.name,
-      code: buf.code,
-      viewState: vsRaw ? JSON.stringify(vsRaw) : null
-    })
+function persistActive(): Promise<void> {
+  captureViewState()
+  const vs = scriptViewStates.get(activeScript.key)
+  const snap: ScriptSnapshot = {
+    key: activeScript.key,
+    savedId: activeScript.savedId,
+    name: activeScript.name,
+    language: activeScript.language,
+    code: activeScript.code,
+    viewState: vs ? JSON.stringify(vs) : null
   }
+  persistChain = persistChain.then(() => doPersist(snap)).catch((err) => {
+    console.error('Failed to save script', err)
+  })
+  return persistChain
 }
 
-function scheduleIdleDraft(): void {
-  if (idleDraftTimer !== null) {
-    clearTimeout(idleDraftTimer)
+function scheduleIdleSave(): void {
+  if (idleSaveTimer !== null) {
+    clearTimeout(idleSaveTimer)
   }
-  idleDraftTimer = setTimeout(() => { void saveDraftAll() }, IDLE_DRAFT_MS)
+  idleSaveTimer = setTimeout(() => { void persistActive() }, IDLE_SAVE_MS)
 }
 
-function onWindowBlur(): void { void saveDraftAll() }
+function onWindowBlur(): void { void persistActive() }
 
 // ── Script execution ──────────────────────────────────────────────────────────
 const running = ref(false)
@@ -592,6 +659,7 @@ function teardownListeners(): void {
 
 async function runScript(): Promise<void> {
   if (!conn.dbPath) return
+  void persistActive()
 
   if (autoClearOutput.value) {
     clearOutput()
@@ -684,7 +752,7 @@ const showHelp = ref(false)
 const monacoContainer = ref<HTMLElement | null>(null)
 const editorArea = ref<HTMLElement | null>(null)
 let editor: monaco.editor.IStandaloneCodeEditor | null = null
-const scriptViewStates = new Map<number | null, monaco.editor.ICodeEditorViewState>()
+const scriptViewStates = new Map<string, monaco.editor.ICodeEditorViewState>()
 
 // ── AI assistant editor-context tool support ──────────────────────────────────
 // Answers the get_editor_content / get_editor_selection tool calls (see
@@ -728,12 +796,11 @@ function initEditor(): void {
     if (!running.value) runScript()
   })
 
-  editor.addCommand(monaco.KeyMod.CtrlCmd | monaco.KeyCode.KeyS, () => saveScript())
+  editor.addCommand(monaco.KeyMod.CtrlCmd | monaco.KeyCode.KeyS, () => { void persistActive() })
 
   editor.onDidChangeModelContent(() => {
     activeScript.code = editor!.getValue()
-    activeScript.dirty = true
-    flushToBuffer()
+    scheduleIdleSave()
   })
 }
 
@@ -793,89 +860,30 @@ function applyPendingCode(): void {
   history.replaceState({ ...state, pendingCode: undefined }, '')
 
   // Save whatever is currently displayed before switching away from it.
-  flushToBuffer()
+  void persistActive()
 
-  // Open a fresh unsaved slot with a unique timestamped name.
+  // Open a fresh script with a unique timestamped name.
   const ts = new Date().toLocaleString([], { dateStyle: 'short', timeStyle: 'short' })
-  activeScript.savedId = null
+  setActive(null)
   activeScript.name = `AI Script — ${ts}`
-  activeScript.language = 'javascript'
   activeScript.code = pendingCode
-  activeScript.dirty = true
   showHelp.value = false
   applyToEditor(pendingCode)
-}
-
-/**
- * Loads all script drafts from the DB, populates editBuffer and scriptViewStates,
- * then makes the most-recently-updated draft the active script.
- * Called before initEditor() so the editor starts with the right code.
- *
- * Drafts whose content is identical to the already-saved script are silently
- * discarded (and removed from the DB) so they never cause a spurious dirty dot.
- */
-async function restoreDrafts(): Promise<void> {
-  const drafts = await window.api.listScriptDrafts()
-  if (drafts.length === 0) {
-    return
-  }
-
-  const dirtyDrafts: ScriptDraft[] = []
-  for (const d of drafts) {
-    if (d.savedId !== null) {
-      const saved = scripts.value.find((x) => x.id === d.savedId)
-      if (saved && saved.name === d.name && saved.code === d.code) {
-        // Draft matches saved state — discard it.
-        void window.api.deleteScriptDraft(d.draftKey)
-        continue
-      }
-    }
-    dirtyDrafts.push(d)
-    editBuffer.set(d.savedId, { name: d.name, code: d.code })
-    if (d.viewState) {
-      try {
-        scriptViewStates.set(d.savedId, JSON.parse(d.viewState) as monaco.editor.ICodeEditorViewState)
-      } catch { /* ignore malformed state */ }
-    }
-  }
-
-  if (dirtyDrafts.length === 0) {
-    return
-  }
-
-  // Activate the most-recently-updated dirty draft (list is already ordered DESC by updated_at)
-  const latest: ScriptDraft = dirtyDrafts[0]
-  if (latest.savedId === null) {
-    activeScript.savedId = null
-    activeScript.name = latest.name
-    activeScript.language = 'javascript'
-    activeScript.code = latest.code
-    activeScript.dirty = true
-  } else {
-    const s = scripts.value.find((x) => x.id === latest.savedId)
-    if (s) {
-      const buf = editBuffer.get(s.id)
-      activeScript.savedId = s.id
-      activeScript.name = buf?.name ?? s.name
-      activeScript.language = s.language
-      activeScript.code = buf?.code ?? s.code
-      activeScript.dirty = true
-    }
-  }
+  void persistActive()
 }
 
 onMounted(async () => {
   window.addEventListener('blur', onWindowBlur)
 
-  unregisterQuitHandler = registerQuitHandler(() => saveDraftAll())
+  unregisterQuitHandler = registerQuitHandler(() => persistActive())
 
   if (!conn.dbConnected) return
   await loadScripts()
-  await restoreDrafts()
+  restoreActiveScript()
   await nextTick()
   initEditor()
   // Restore view state for whatever script is now active
-  const vs = scriptViewStates.get(activeScript.savedId) ?? null
+  const vs = scriptViewStates.get(activeScript.key) ?? null
   if (vs && editor) {
     editor.restoreViewState(vs)
   }
@@ -893,7 +901,7 @@ onActivated(() => {
   registerEditorAiContextListener()
   applyPendingCode()
   if (editor) {
-    const vs = scriptViewStates.get(activeScript.savedId) ?? null
+    const vs = scriptViewStates.get(activeScript.key) ?? null
     editor.restoreViewState(vs)
   }
 })
@@ -902,17 +910,12 @@ onDeactivated(() => {
   window.removeEventListener('keydown', onKeydown)
   offLlmGetEditorRequest?.()
   offLlmGetEditorRequest = null
-  if (editor) {
-    const vs = editor.saveViewState()
-    if (vs) {
-      scriptViewStates.set(activeScript.savedId, vs)
-    }
-  }
+  void persistActive()
 })
 
 onBeforeUnmount(() => {
-  if (idleDraftTimer !== null) {
-    clearTimeout(idleDraftTimer)
+  if (idleSaveTimer !== null) {
+    clearTimeout(idleSaveTimer)
   }
   unregisterQuitHandler?.()
   window.removeEventListener('blur', onWindowBlur)
@@ -927,7 +930,7 @@ onBeforeUnmount(() => {
 watch(() => conn.dbConnected, async (v) => {
   if (v) {
     await loadScripts()
-    await restoreDrafts()
+    restoreActiveScript()
     await nextTick()
     if (!editor) {
       initEditor()
@@ -1092,12 +1095,6 @@ watch(() => conn.dbConnected, async (v) => {
   background: var(--border);
   padding: 2px 6px;
   border-radius: 4px;
-}
-
-.dirty-dot {
-  color: var(--primary);
-  font-size: 18px;
-  line-height: 1;
 }
 
 .toolbar-sep {

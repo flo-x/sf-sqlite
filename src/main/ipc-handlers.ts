@@ -40,7 +40,9 @@ import type {
   ScriptLog,
   ScriptComplete,
   ScriptProgress,
-  TableInfo
+  TableInfo,
+  JobType,
+  JobVersionReason
 } from '../shared/types'
 
 function buildDdlSchema(tables: TableInfo[]): string {
@@ -297,13 +299,10 @@ async function startExtractRun(jobId: number, runId: string): Promise<JobResult>
   const job = allJobs.find((j) => j.id === jobId)
   if (!job) throw new Error(`Extract job ${jobId} not found`)
 
-  // The effective (draft-if-present, else saved) version is what's about to run. If its
-  // last silent autosave flagged it invalid, re-validate now for a fresh, accurate message
-  // and refuse to run — this is the enforcement point for every execution path, including
-  // headless Script runs that never touch the renderer's draft-save flow.
-  if (job.hasDraft && job.draftValid === false) {
-    const freshError = validateExtractJobInput(job, jobId, allJobs.filter((j) => j.id !== jobId))
-    throw new Error(freshError ?? job.draftError ?? 'This job has unsaved changes that failed validation.')
+  // Jobs are auto-saved as typed, even when invalid, so validity is enforced here, at
+  // execution time, for every path (including headless Script runs).
+  if (job.validationError) {
+    throw new Error(job.validationError)
   }
 
   // Verify (and if necessary refresh) the Salesforce session before starting.
@@ -314,7 +313,14 @@ async function startExtractRun(jobId: number, runId: string): Promise<JobResult>
   scheduler.registerRun('extract', jobId, runId)
   const resultPromise = scheduler.awaitCompletion(runId)
 
-  const runHistId = db.startRunHistory(jobId)
+  // Record the exact definition this run executes (no-op if unchanged since the last version).
+  let versionId: number | null = null
+  try {
+    versionId = db.recordJobVersion('extract', jobId, job as unknown as Record<string, unknown>, 'run').id
+  } catch (err) {
+    console.error('Failed to record job version', err)
+  }
+  const runHistId = db.startRunHistory(jobId, versionId)
   const startTime = Date.now()
   let lastFetched = 0
 
@@ -529,13 +535,10 @@ async function startWritebackRun(jobId: number, runId: string): Promise<Writebac
   const job = allJobs.find((j) => j.id === jobId)
   if (!job) throw new Error(`Writeback job ${jobId} not found`)
 
-  // The effective (draft-if-present, else saved) version is what's about to run. If its
-  // last silent autosave flagged it invalid, re-validate now for a fresh, accurate message
-  // and refuse to run — this is the enforcement point for every execution path, including
-  // headless Script runs that never touch the renderer's draft-save flow.
-  if (job.hasDraft && job.draftValid === false) {
-    const freshError = validateWritebackJobInput(job, jobId, allJobs.filter((j) => j.id !== jobId))
-    throw new Error(freshError ?? job.draftError ?? 'This job has unsaved changes that failed validation.')
+  // Jobs are auto-saved as typed, even when invalid, so validity is enforced here, at
+  // execution time, for every path (including headless Script runs).
+  if (job.validationError) {
+    throw new Error(job.validationError)
   }
 
   // Verify (and if necessary refresh) the Salesforce session before starting.
@@ -546,7 +549,14 @@ async function startWritebackRun(jobId: number, runId: string): Promise<Writebac
 
   // Start run history before executing SQL so we always have a record,
   // even if the query itself is invalid.
-  const runHistId = db.startWritebackRunHistory(jobId, job.useBulkApi ?? false)
+  // Record the exact definition this run executes (no-op if unchanged since the last version).
+  let versionId: number | null = null
+  try {
+    versionId = db.recordJobVersion('writeback', jobId, job as unknown as Record<string, unknown>, 'run').id
+  } catch (err) {
+    console.error('Failed to record job version', err)
+  }
+  const runHistId = db.startWritebackRunHistory(jobId, job.useBulkApi ?? false, versionId)
 
   let columns: string[]
   try {
@@ -1183,19 +1193,6 @@ export function registerIpcHandlers(): void {
   ipcMain.handle('query:delete', (_e, id: number) => db.deleteQuery(id))
   ipcMain.handle('query:reorder', (_e, ids: number[]) => db.reorderQueries(ids))
 
-  // ── Query Drafts ─────────────────────────────────────────────────────────────
-
-  ipcMain.handle('query:drafts:list', () => db.listQueryDrafts())
-  ipcMain.handle('query:drafts:upsert', (_e, draft) => db.upsertQueryDraft(draft))
-  ipcMain.handle('query:drafts:delete', (_e, tabKey: string) => db.deleteQueryDraft(tabKey))
-
-  // ── Script Drafts ─────────────────────────────────────────────────────────────
-
-  ipcMain.handle('script:drafts:list', () => db.listScriptDrafts())
-  ipcMain.handle('script:drafts:upsert', (_e, draft) => db.upsertScriptDraft(draft))
-  ipcMain.handle('script:drafts:delete', (_e, draftKey: string) => db.deleteScriptDraft(draftKey))
-
-
   // ── Salesforce ───────────────────────────────────────────────────────────────
 
   ipcMain.handle('sf:connect-oauth', (_e, clientId: string, loginUrl: string) =>
@@ -1315,8 +1312,8 @@ export function registerIpcHandlers(): void {
   ipcMain.handle('extract:delete', (_e, jobId: number) => db.deleteExtractJob(jobId))
   ipcMain.handle('extract:duplicate', (_e, jobId: number) => db.duplicateExtractJob(jobId))
   ipcMain.handle('extract:history', (_e, jobId: number) => db.getRunHistory(jobId))
-  ipcMain.handle('extract:draft:save', (_e, jobId: number, draft: ExtractJobInput) => db.saveExtractJobDraft(jobId, draft))
-  ipcMain.handle('extract:draft:clear', (_e, jobId: number) => db.clearExtractJobDraft(jobId))
+  ipcMain.handle('extract:update', (_e, jobId: number, input: ExtractJobInput) => db.updateExtractJob(jobId, input))
+
 
   ipcMain.handle('extract:start', async (_e, jobId: number): Promise<string> => {
     const runId = randomUUID()
@@ -1339,8 +1336,20 @@ export function registerIpcHandlers(): void {
   ipcMain.handle('writeback:duplicate', (_e, jobId: number) => db.duplicateWritebackJob(jobId))
   ipcMain.handle('writeback:history', (_e, jobId: number) => db.getWritebackRunHistory(jobId))
   ipcMain.handle('writeback:preview', (_e, sql: string) => db.previewWritebackQuery(sql))
-  ipcMain.handle('writeback:draft:save', (_e, jobId: number, draft: WritebackJobInput) => db.saveWritebackJobDraft(jobId, draft))
-  ipcMain.handle('writeback:draft:clear', (_e, jobId: number) => db.clearWritebackJobDraft(jobId))
+  ipcMain.handle('writeback:update', (_e, jobId: number, input: WritebackJobInput) => db.updateWritebackJob(jobId, input))
+
+
+  // ── Job versions ─────────────────────────────────────────────────────────────
+
+  ipcMain.handle('job:versions:list', (_e, type: JobType, jobId: number) => db.listJobVersions(type, jobId))
+  ipcMain.handle(
+    'job:versions:record',
+    (_e, type: JobType, jobId: number, reason: JobVersionReason, definition?: Record<string, unknown>) =>
+      definition
+        ? db.recordJobVersion(type, jobId, definition, reason)
+        : db.recordCurrentJobVersion(type, jobId, reason)
+  )
+  ipcMain.handle('job:versions:restore', (_e, versionId: number) => db.restoreJobVersion(versionId))
 
   // ── Exec-table access (REST API writeback) ────────────────────────────────────
 
