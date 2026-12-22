@@ -399,3 +399,77 @@ export interface DebugFlags {
    *  each batch read and batch update applied to the exec table. */
   wbSql: boolean
 }
+
+// ── Table-linked spreadsheets ───────────────────────────────────────────────
+
+export type SheetKeyKind = 'pk' | 'column' | 'rowid'
+
+export interface SpreadsheetSummary {
+  id: number
+  name: string
+  tableName: string
+  keyKind: SheetKeyKind
+  keyColumn: string | null
+  dirty: boolean
+  createdAt: string
+  updatedAt: string
+}
+
+export interface Spreadsheet extends SpreadsheetSummary {
+  /** Univer workbook snapshot (JSON), or null for a never-opened spreadsheet. */
+  workbookJson: string | null
+  /** Identifiers that were present in the table at the last refresh/writeback. */
+  syncedKeys: string[]
+}
+
+export interface SpreadsheetCreateInput {
+  name: string
+  tableName: string
+  keyKind: SheetKeyKind
+  keyColumn: string | null
+}
+
+export interface SpreadsheetUpdateInput {
+  name?: string
+  workbookJson?: string | null
+  syncedKeys?: string[]
+  dirty?: boolean
+}
+
+export interface SheetTableInfo {
+  columns: { name: string; pk: number }[]
+  rowCount: number
+  /** The single-column primary key, if the table has exactly one. */
+  pkColumn: string | null
+}
+
+export interface SheetKeySpec {
+  kind: SheetKeyKind
+  column: string | null
+}
+
+export interface SheetReadResult {
+  /** Each row is [key, ...values for the requested columns]. */
+  rows: unknown[][]
+}
+
+export interface SheetWritebackRow {
+  /** Identifier from the sheet; null/'' when empty. */
+  key: string | number | null
+  values: unknown[]
+}
+
+export interface SheetWritebackOptions {
+  deleteMissing: boolean
+  dryRun: boolean
+}
+
+export interface SheetWritebackResult {
+  created: number
+  updated: number
+  unchanged: number
+  deleted: number
+  skipped: number
+  /** Aligned with the input rows: rowid of each inserted row for rowid-keyed sheets, else null. */
+  newRowids: (number | null)[]
+}

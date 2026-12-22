@@ -225,6 +225,7 @@
           <span v-else-if="rowCountLoading" class="badge badge-gray" style="margin-left: 4px;">counting…</span>
           <div class="toolbar-right">
             <button class="btn btn-ghost btn-sm" @click="openInQuery">Open in Query Editor</button>
+            <button v-if="selectedTable.type === 'table'" class="btn btn-ghost btn-sm" @click="sheetTable = selectedTable.name">Open as Spreadsheet</button>
             <button class="btn btn-ghost btn-sm" @click="startRename">Rename</button>
             <button class="btn btn-danger btn-sm" @click="dropTable">Delete</button>
           </div>
@@ -339,9 +340,12 @@
     <!-- Context menu -->
     <div v-if="ctxMenu" class="ctx-menu" :style="{ top: ctxMenu.y + 'px', left: ctxMenu.x + 'px' }">
       <div class="ctx-item" @click="openInQueryCtx">Open in Query Editor</div>
+      <div v-if="ctxMenu.table.type === 'table'" class="ctx-item" @click="openAsSpreadsheetCtx">Open as Spreadsheet</div>
       <div class="ctx-item" @click="startRenameCtx">Rename</div>
       <div class="ctx-item ctx-danger" @click="dropTableCtx">Delete</div>
     </div>
+
+    <OpenAsSpreadsheetDialog v-if="sheetTable" :table-name="sheetTable" @close="sheetTable = null" />
 
     <!-- Vacuum confirmation modal -->
     <div v-if="vacuumConfirm" class="vacuum-overlay" @click.self="vacuumConfirm = null">
@@ -404,6 +408,7 @@ import { useRouter } from 'vue-router'
 import { useConnectionStore } from '../stores/connection'
 import { useQueryStore } from '../stores/query'
 import DataGrid from '../components/DataGrid.vue'
+import OpenAsSpreadsheetDialog from '../components/spreadsheet/OpenAsSpreadsheetDialog.vue'
 import type { TableInfo, CsvPreview, SortCriterion } from '../../../shared/types'
 
 const conn = useConnectionStore()
@@ -922,6 +927,14 @@ async function openInQuery(): Promise<void> {
   }
   queryStore.newTab(selectedTable.value.name, `SELECT * FROM "${selectedTable.value.name}" LIMIT 100`)
   router.push('/query')
+}
+
+const sheetTable = ref<string | null>(null)
+function openAsSpreadsheetCtx(): void {
+  if (ctxMenu.value) {
+    sheetTable.value = ctxMenu.value.table.name
+  }
+  ctxMenu.value = null
 }
 
 function openInQueryCtx(): void {

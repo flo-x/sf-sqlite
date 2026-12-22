@@ -42,7 +42,12 @@ import type {
   ScriptProgress,
   TableInfo,
   JobType,
-  JobVersionReason
+  JobVersionReason,
+  SpreadsheetCreateInput,
+  SpreadsheetUpdateInput,
+  SheetKeySpec,
+  SheetWritebackRow,
+  SheetWritebackOptions
 } from '../shared/types'
 
 function buildDdlSchema(tables: TableInfo[]): string {
@@ -1067,6 +1072,32 @@ export function registerIpcHandlers(): void {
   ipcMain.handle('db:table-row-count', (_e, tableName: string) => db.getTableRowCount(tableName))
 
   ipcMain.handle('db:query', (_e, sql: string) => db.executeQuery(sql))
+
+  // ── Table-linked spreadsheets ──────────────────────────────────────────
+  ipcMain.handle('sheet:list', (_e, tableName?: string) => db.listSpreadsheets(tableName))
+  ipcMain.handle('sheet:get', (_e, id: number) => db.getSpreadsheet(id))
+  ipcMain.handle('sheet:create', (_e, input: SpreadsheetCreateInput) => db.createSpreadsheet(input))
+  ipcMain.handle('sheet:update', (_e, id: number, patch: SpreadsheetUpdateInput) => db.updateSpreadsheet(id, patch))
+  ipcMain.handle('sheet:delete', (_e, id: number) => db.deleteSpreadsheet(id))
+  ipcMain.handle('sheet:table-info', (_e, tableName: string) => db.getSheetTableInfo(tableName))
+  ipcMain.handle('sheet:column-unique', (_e, tableName: string, column: string) =>
+    db.isColumnUniqueNotNull(tableName, column)
+  )
+  ipcMain.handle('sheet:read', (_e, tableName: string, key: SheetKeySpec, columns: string[]) =>
+    db.readTableForSheet(tableName, key, columns)
+  )
+  ipcMain.handle(
+    'sheet:writeback',
+    (
+      _e,
+      tableName: string,
+      key: SheetKeySpec,
+      columns: string[],
+      rows: SheetWritebackRow[],
+      syncedKeys: string[],
+      opts: SheetWritebackOptions
+    ) => db.writebackSheet(tableName, key, columns, rows, syncedKeys, opts)
+  )
 
   // ── Server-side pagination for query results ───────────────────────────────
   ipcMain.handle('db:query-init', (_e, sql: string, pageSize: number) =>

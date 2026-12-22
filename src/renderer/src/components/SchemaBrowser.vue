@@ -43,7 +43,10 @@
       <div class="ctx-item" @click="ctxSelectAll">SELECT * FROM {{ ctxMenu.table.name }}</div>
       <div class="ctx-item" @click="copyName">Copy name</div>
       <div class="ctx-item" @click="openInExplorer">Open in Explorer</div>
+      <div v-if="ctxMenu.table.type === 'table'" class="ctx-item" @click="openAsSpreadsheet">Open as Spreadsheet</div>
     </div>
+
+    <OpenAsSpreadsheetDialog v-if="sheetTable" :table-name="sheetTable" @close="sheetTable = null" />
   </div>
 </template>
 
@@ -52,6 +55,7 @@ import { ref, computed, onMounted, onUnmounted } from 'vue'
 import { useRouter } from 'vue-router'
 import type { TableInfo } from '../../../shared/types'
 import { useConnectionStore } from '../stores/connection'
+import OpenAsSpreadsheetDialog from './spreadsheet/OpenAsSpreadsheetDialog.vue'
 
 const props = defineProps<{ tables: TableInfo[] }>()
 const emit = defineEmits<{ insert: [text: string]; openExplorer: [name: string] }>()
@@ -123,6 +127,12 @@ function ctxSelectAll(): void {
 function copyName(): void {
   if (!ctxMenu.value) return
   navigator.clipboard.writeText(ctxMenu.value.table.name)
+  ctxMenu.value = null
+}
+const sheetTable = ref<string | null>(null)
+function openAsSpreadsheet(): void {
+  if (!ctxMenu.value) return
+  sheetTable.value = ctxMenu.value.table.name
   ctxMenu.value = null
 }
 function openInExplorer(): void {

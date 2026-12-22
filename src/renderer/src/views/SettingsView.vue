@@ -47,15 +47,32 @@
       <!-- UI Settings Section -->
       <section v-if="settingsTab === 'ui'" class="settings-section">
         <h3 class="settings-section-title">Job List</h3>
-        <div class="settings-row">
-          <label class="settings-checkbox-label">
+        <div class="form-group">
+          <label class="toggle-label">
             <input type="checkbox" v-model="uiPrefs.compactJobList" />
             Use compact job list spacing
           </label>
-          <div class="settings-hint">
+          <div class="settings-hint" style="margin-top: 4px">
             When enabled, each row in the job list uses less vertical space.
           </div>
         </div>
+
+        <h3 class="settings-section-title" style="margin-top: 24px;">Spreadsheets</h3>
+        <div class="form-group">
+          <label for="sheet-row-limit">Maximum rows per spreadsheet</label>
+          <input
+            id="sheet-row-limit"
+            type="number"
+            min="1"
+            step="1000"
+            style="width: 140px; display: block; margin-top: 4px;"
+            :value="uiPrefs.spreadsheetRowLimit"
+            @change="onSheetLimitChange(($event.target as HTMLInputElement).value)"
+          />
+        </div>
+        <p class="settings-hint">
+          A table can only be opened as a spreadsheet when it has at most this many rows.
+        </p>
       </section>
 
       <!-- LLM Provider Section -->
@@ -616,7 +633,7 @@
 
 <script setup lang="ts">
 import { ref, computed, onMounted, onUnmounted, nextTick } from 'vue'
-import { useUiPrefs } from '../composables/useUiPrefs'
+import { useUiPrefs, DEFAULT_SPREADSHEET_ROW_LIMIT } from '../composables/useUiPrefs'
 import type { DebugFlags } from '../../../shared/types'
 
 interface LlmSettings {
@@ -646,6 +663,10 @@ const providers = [
 ]
 
 const uiPrefs = useUiPrefs()
+function onSheetLimitChange(raw: string): void {
+  const n = Math.floor(Number(raw))
+  uiPrefs.spreadsheetRowLimit = Number.isFinite(n) && n > 0 ? n : DEFAULT_SPREADSHEET_ROW_LIMIT
+}
 const settingsTab = ref<'ui' | 'provider' | 'prompt' | 'network' | 'about' | 'diagnostics'>('ui')
 const encryptionAvailable = ref(true)
 const saving = ref(false)

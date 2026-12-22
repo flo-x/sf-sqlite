@@ -9,7 +9,11 @@ const STORAGE_KEY = 'sf-sqlite-ui-prefs'
 interface UiPrefs {
   /** When true, job list rows use the tighter vertical padding. */
   compactJobList: boolean
+  /** Maximum number of rows a table may have to be opened as a spreadsheet. */
+  spreadsheetRowLimit: number
 }
+
+export const DEFAULT_SPREADSHEET_ROW_LIMIT = 10000
 
 function load(): UiPrefs {
   try {
@@ -17,11 +21,15 @@ function load(): UiPrefs {
     if (raw) {
       const parsed = JSON.parse(raw) as Partial<UiPrefs> & { relaxedJobList?: boolean }
       return {
-        compactJobList: parsed.compactJobList ?? (typeof parsed.relaxedJobList === 'boolean' ? !parsed.relaxedJobList : false)
+        compactJobList: parsed.compactJobList ?? (typeof parsed.relaxedJobList === 'boolean' ? !parsed.relaxedJobList : false),
+        spreadsheetRowLimit:
+          typeof parsed.spreadsheetRowLimit === 'number' && parsed.spreadsheetRowLimit > 0
+            ? Math.floor(parsed.spreadsheetRowLimit)
+            : DEFAULT_SPREADSHEET_ROW_LIMIT
       }
     }
   } catch { /* ignore */ }
-  return { compactJobList: false }
+  return { compactJobList: false, spreadsheetRowLimit: DEFAULT_SPREADSHEET_ROW_LIMIT }
 }
 
 const prefs = reactive<UiPrefs>(load())

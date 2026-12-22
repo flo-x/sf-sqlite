@@ -18,7 +18,7 @@ export const router = createRouter({
     { path: '/explorer', component: ExplorerView },
     { path: '/query', component: QueryView },
     { path: '/scripts', component: ScriptsView },
-    { path: '/spreadsheets', component: SpreadsheetsView },
+    { path: '/spreadsheets/:id?', component: SpreadsheetsView },
     { path: '/settings', component: SettingsView }
   ]
 })

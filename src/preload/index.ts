@@ -1,5 +1,15 @@
 import { contextBridge, ipcRenderer } from 'electron'
 import type {
+  Spreadsheet,
+  SpreadsheetSummary,
+  SpreadsheetCreateInput,
+  SpreadsheetUpdateInput,
+  SheetTableInfo,
+  SheetKeySpec,
+  SheetReadResult,
+  SheetWritebackRow,
+  SheetWritebackOptions,
+  SheetWritebackResult,
   TableInfo,
   QueryResult,
   CsvPreview,
@@ -43,6 +53,26 @@ const api = {
 
   getDatabaseInfo: (): Promise<TableInfo[]> =>
     ipcRenderer.invoke('db:info'),
+
+  sheetList: (tableName?: string): Promise<SpreadsheetSummary[]> => ipcRenderer.invoke('sheet:list', tableName),
+  sheetGet: (id: number): Promise<Spreadsheet | null> => ipcRenderer.invoke('sheet:get', id),
+  sheetCreate: (input: SpreadsheetCreateInput): Promise<number> => ipcRenderer.invoke('sheet:create', input),
+  sheetUpdate: (id: number, patch: SpreadsheetUpdateInput): Promise<void> => ipcRenderer.invoke('sheet:update', id, patch),
+  sheetDelete: (id: number): Promise<void> => ipcRenderer.invoke('sheet:delete', id),
+  sheetTableInfo: (tableName: string): Promise<SheetTableInfo> => ipcRenderer.invoke('sheet:table-info', tableName),
+  sheetColumnUnique: (tableName: string, column: string): Promise<boolean> =>
+    ipcRenderer.invoke('sheet:column-unique', tableName, column),
+  sheetRead: (tableName: string, key: SheetKeySpec, columns: string[]): Promise<SheetReadResult> =>
+    ipcRenderer.invoke('sheet:read', tableName, key, columns),
+  sheetWriteback: (
+    tableName: string,
+    key: SheetKeySpec,
+    columns: string[],
+    rows: SheetWritebackRow[],
+    syncedKeys: string[],
+    opts: SheetWritebackOptions
+  ): Promise<SheetWritebackResult> =>
+    ipcRenderer.invoke('sheet:writeback', tableName, key, columns, rows, syncedKeys, opts),
 
   getTableRowCount: (tableName: string): Promise<number> =>
     ipcRenderer.invoke('db:table-row-count', tableName),

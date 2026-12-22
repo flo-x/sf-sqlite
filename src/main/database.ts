@@ -25,7 +25,17 @@ import type {
   JobType,
   JobVersion,
   JobVersionReason,
-  JobVersionRestoreResult
+  JobVersionRestoreResult,
+  Spreadsheet,
+  SpreadsheetSummary,
+  SpreadsheetCreateInput,
+  SpreadsheetUpdateInput,
+  SheetTableInfo,
+  SheetKeySpec,
+  SheetReadResult,
+  SheetWritebackRow,
+  SheetWritebackOptions,
+  SheetWritebackResult
 } from '../shared/types'
 import { validateExtractJobInput, validateWritebackJobInput, isDuplicateExtractJobName, isDuplicateWritebackJobName } from '../shared/jobValidation'
 
@@ -287,6 +297,19 @@ function initMetaTables(): void {
     CREATE TABLE IF NOT EXISTS _sf_bridge_settings (
       key   TEXT PRIMARY KEY,
       value TEXT NOT NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS _sf_bridge_spreadsheets (
+      id                INTEGER PRIMARY KEY AUTOINCREMENT,
+      name              TEXT    NOT NULL,
+      table_name        TEXT    NOT NULL,
+      key_kind          TEXT    NOT NULL,
+      key_column        TEXT,
+      workbook_json     TEXT,
+      synced_keys_json  TEXT    NOT NULL DEFAULT '[]',
+      dirty             INTEGER NOT NULL DEFAULT 0,
+      created_at        TEXT    NOT NULL DEFAULT (datetime('now')),
+      updated_at        TEXT    NOT NULL DEFAULT (datetime('now'))
     );
 
     CREATE TABLE IF NOT EXISTS _sf_bridge_scripts (
@@ -2216,4 +2239,257 @@ export function wbExecDropTable(runId: string): void {
   } catch {
     // Ignore errors (DB might be closed)
   }
+}
+
+
+// ── Table-linked spreadsheets ───────────────────────────────────────────────
+
+interface SpreadsheetRow {
+  id: number
+  name: string
+  table_name: string
+  key_kind: string
+  key_column: string | null
+  workbook_json: string | null
+  synced_keys_json: string
+  dirty: number
+  created_at: string
+  updated_at: string
+}
+
+function toSheetSummary(r: SpreadsheetRow): SpreadsheetSummary {
+  return {
+    id: r.id,
+    name: r.name,
+    tableName: r.table_name,
+    keyKind: r.key_kind as SpreadsheetSummary['keyKind'],
+    keyColumn: r.key_column,
+    dirty: r.dirty === 1,
+    createdAt: r.created_at,
+    updatedAt: r.updated_at
+  }
+}
+
+export function listSpreadsheets(tableName?: string): SpreadsheetSummary[] {
+  const d = getDb()
+  const cols = 'id, name, table_name, key_kind, key_column, dirty, created_at, updated_at'
+  const rows = (tableName
+    ? d.prepare(`SELECT ${cols} FROM _sf_bridge_spreadsheets WHERE table_name = ? ORDER BY id`).all(tableName)
+    : d.prepare(`SELECT ${cols} FROM _sf_bridge_spreadsheets ORDER BY name COLLATE NOCASE, id`).all()) as SpreadsheetRow[]
+  return rows.map(toSheetSummary)
+}
+
+export function getSpreadsheet(id: number): Spreadsheet | null {
+  const r = getDb().prepare('SELECT * FROM _sf_bridge_spreadsheets WHERE id = ?').get(id) as SpreadsheetRow | undefined
+  if (!r) {
+    return null
+  }
+  let syncedKeys: string[] = []
+  try {
+    syncedKeys = JSON.parse(r.synced_keys_json) as string[]
+  } catch {
+    syncedKeys = []
+  }
+  return { ...toSheetSummary(r), workbookJson: r.workbook_json, syncedKeys }
+}
+
+export function createSpreadsheet(input: SpreadsheetCreateInput): number {
+  const res = getDb()
+    .prepare('INSERT INTO _sf_bridge_spreadsheets (name, table_name, key_kind, key_column) VALUES (?, ?, ?, ?)')
+    .run(input.name, input.tableName, input.keyKind, input.keyColumn)
+  return Number(res.lastInsertRowid)
+}
+
+export function updateSpreadsheet(id: number, patch: SpreadsheetUpdateInput): void {
+  const sets: string[] = []
+  const params: unknown[] = []
+  if (patch.name !== undefined) {
+    sets.push('name = ?')
+    params.push(patch.name)
+  }
+  if (patch.workbookJson !== undefined) {
+    sets.push('workbook_json = ?')
+    params.push(patch.workbookJson)
+  }
+  if (patch.syncedKeys !== undefined) {
+    sets.push('synced_keys_json = ?')
+    params.push(JSON.stringify(patch.syncedKeys))
+  }
+  if (patch.dirty !== undefined) {
+    sets.push('dirty = ?')
+    params.push(patch.dirty ? 1 : 0)
+  }
+  if (sets.length === 0) {
+    return
+  }
+  sets.push(`updated_at = datetime('now')`)
+  getDb().prepare(`UPDATE _sf_bridge_spreadsheets SET ${sets.join(', ')} WHERE id = ?`).run(...params, id)
+}
+
+export function deleteSpreadsheet(id: number): void {
+  getDb().prepare('DELETE FROM _sf_bridge_spreadsheets WHERE id = ?').run(id)
+}
+
+export function getSheetTableInfo(tableName: string): SheetTableInfo {
+  const d = getDb()
+  const cols = d.prepare(`PRAGMA table_info(${escapeId(tableName)})`).all() as Array<{ name: string; pk: number }>
+  const pks = cols.filter((c) => c.pk > 0)
+  return {
+    columns: cols.map((c) => ({ name: c.name, pk: c.pk })),
+    rowCount: getTableRowCount(tableName),
+    pkColumn: pks.length === 1 ? pks[0].name : null
+  }
+}
+
+/** True when every value of the column is non-null and distinct. */
+export function isColumnUniqueNotNull(tableName: string, column: string): boolean {
+  const c = escapeId(column)
+  const row = getDb()
+    .prepare(`SELECT COUNT(*) AS total, COUNT(${c}) AS nn, COUNT(DISTINCT ${c}) AS dist FROM ${escapeId(tableName)}`)
+    .get() as { total: number; nn: number; dist: number }
+  return row.total === row.nn && row.nn === row.dist
+}
+
+function sheetKeyExpr(key: SheetKeySpec): string {
+  return key.kind === 'rowid' || !key.column ? 'rowid' : escapeId(key.column)
+}
+
+/** Rows are [key, ...values of `columns`], ordered by key. */
+export function readTableForSheet(tableName: string, key: SheetKeySpec, columns: string[]): SheetReadResult {
+  const keyExpr = sheetKeyExpr(key)
+  const colList = [keyExpr, ...columns.map(escapeId)].join(', ')
+  const rows = getDb()
+    .prepare(`SELECT ${colList} FROM ${escapeId(tableName)} ORDER BY ${keyExpr}`)
+    .raw(true)
+    .all() as unknown[][]
+  return { rows }
+}
+
+function normSheetValue(v: unknown): unknown {
+  if (v === undefined || v === null || v === '') {
+    return null
+  }
+  if (typeof v === 'boolean') {
+    return v ? 1 : 0
+  }
+  return v
+}
+
+function sameSheetValue(a: unknown, b: unknown): boolean {
+  const x = normSheetValue(a)
+  const y = normSheetValue(b)
+  if (x === null || y === null) {
+    return x === y
+  }
+  return String(x) === String(y)
+}
+
+export function writebackSheet(
+  tableName: string,
+  key: SheetKeySpec,
+  columns: string[],
+  rows: SheetWritebackRow[],
+  syncedKeys: string[],
+  opts: SheetWritebackOptions
+): SheetWritebackResult {
+  const d = getDb()
+  const isRowid = key.kind === 'rowid' || !key.column
+  const existing = new Map<string, { orig: unknown; values: unknown[] }>()
+  for (const r of readTableForSheet(tableName, key, columns).rows) {
+    existing.set(String(r[0]), { orig: r[0], values: r.slice(1) })
+  }
+
+  const result: SheetWritebackResult = {
+    created: 0,
+    updated: 0,
+    unchanged: 0,
+    deleted: 0,
+    skipped: 0,
+    newRowids: rows.map(() => null)
+  }
+  const inserts: number[] = []
+  const updates: { orig: unknown; values: unknown[] }[] = []
+  const sheetKeys = new Set<string>()
+
+  rows.forEach((row, i) => {
+    const empty = row.key === null || row.key === undefined || row.key === ''
+    if (empty) {
+      if (isRowid) {
+        inserts.push(i)
+        result.created++
+      } else {
+        result.skipped++
+      }
+      return
+    }
+    const k = String(row.key)
+    sheetKeys.add(k)
+    const ex = existing.get(k)
+    if (ex) {
+      if (columns.some((_, j) => !sameSheetValue(ex.values[j], row.values[j]))) {
+        updates.push({ orig: ex.orig, values: row.values })
+        result.updated++
+      } else {
+        result.unchanged++
+      }
+    } else if (isRowid) {
+      // A rowid that isn't in the table can't be inserted reliably.
+      result.skipped++
+    } else {
+      inserts.push(i)
+      result.created++
+    }
+  })
+
+  const toDelete: unknown[] = []
+  if (opts.deleteMissing) {
+    for (const k of syncedKeys) {
+      const ex = existing.get(String(k))
+      if (ex && !sheetKeys.has(String(k))) {
+        toDelete.push(ex.orig)
+      }
+    }
+  }
+  result.deleted = toDelete.length
+
+  if (opts.dryRun) {
+    return result
+  }
+
+  const tn = escapeId(tableName)
+  const keyExpr = sheetKeyExpr(key)
+  const run = d.transaction(() => {
+    if (updates.length > 0 && columns.length > 0) {
+      const stmt = d.prepare(`UPDATE ${tn} SET ${columns.map((c) => `${escapeId(c)} = ?`).join(', ')} WHERE ${keyExpr} = ?`)
+      for (const u of updates) {
+        stmt.run(...u.values.map(normSheetValue), u.orig)
+      }
+    }
+    if (toDelete.length > 0) {
+      const stmt = d.prepare(`DELETE FROM ${tn} WHERE ${keyExpr} = ?`)
+      for (const k of toDelete) {
+        stmt.run(k)
+      }
+    }
+    if (inserts.length > 0) {
+      const insCols = isRowid ? columns : [key.column as string, ...columns]
+      const stmt =
+        insCols.length > 0
+          ? d.prepare(`INSERT INTO ${tn} (${insCols.map(escapeId).join(', ')}) VALUES (${insCols.map(() => '?').join(', ')})`)
+          : d.prepare(`INSERT INTO ${tn} DEFAULT VALUES`)
+      for (const i of inserts) {
+        const vals = rows[i].values.map(normSheetValue)
+        const params = isRowid ? vals : [rows[i].key, ...vals]
+        const res = stmt.run(...params)
+        // Only rowid-keyed sheets get the new rowid back into the identifier
+        // column; for primary-key or column identifiers the value the user
+        // typed is the identifier and must stay as it is.
+        if (isRowid) {
+          result.newRowids[i] = Number(res.lastInsertRowid)
+        }
+      }
+    }
+  })
+  run()
+  return result
 }

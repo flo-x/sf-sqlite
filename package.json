@@ -17,8 +17,10 @@
   "dependencies": {
     "@anthropic-ai/sdk": "^0.104.2",
     "@mistralai/mistralai": "^2.2.6",
-    "@univerjs/preset-sheets-core": "^0.25.1",
-    "@univerjs/presets": "^0.25.1",
+    "@univerjs/preset-sheets-core": "^1.6.3",
+    "@univerjs/preset-sheets-filter": "^1.6.3",
+    "@univerjs/preset-sheets-find-replace": "^1.6.3",
+    "@univerjs/presets": "^1.6.3",
     "better-sqlite3": "^12.11.1",
     "dompurify": "^3.4.11",
     "electron-updater": "^6.8.9",
